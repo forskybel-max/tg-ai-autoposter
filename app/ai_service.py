@@ -163,6 +163,19 @@ class AIService:
                 rewritten_text="",
             )
 
+        # 1.5 Жёсткий программный фильтр очевидного оффтопа (раздачи игр Steam/Epic Games/PS/Xbox и т.п.),
+        #     чтобы даже слабая резервная модель (flash-lite) никогда не пропустила раздачу игры как "#халява"!
+        if filter_ads and not extra_instruction:
+            is_off, off_reason = self.is_programmatic_offtopic(precleaned_original)
+            if is_off:
+                return AIResult(
+                    is_rejected=True,
+                    reject_reason=off_reason,
+                    rewritten_text="",
+                    ai_score=2,
+                    ai_category="offtopic",
+                )
+
         # 2. Быстрая программная проверка на дубликаты по последним 150 постам
         #    (dHash картинок + совпадение внешних URL + стемминг слов + 4-граммы)
         if filter_ads and not extra_instruction:
@@ -283,7 +296,8 @@ class AIService:
             "увольнения, жалобы бывших сотрудников, интервью инвесторов, споры о лицензиях и политике безопасности (safety/policy);\n"
             "- PR-КЕЙСЫ И АКАДЕМИЧЕСКАЯ УЗКОСТЬ: корпоративные истории «Компания X внедрила OpenAI», отчёты о сотрудничестве с художниками, "
             "узконаучные медицинские/академические статьи без продукта для обычных пользователей;\n"
-            "- ОФФТОП И МЕМЫ: еда, кино, обычные игры, гаджеты без ИИ, политика, криминал, шутки без пользы;\n"
+            "- ОФФТОП И МЕМЫ (СТРОГО ОТКЛОНЯЙ!): ЛЮБЫЕ раздачи компьютерных/мобильных игр (Epic Games Store, Steam, GOG, PlayStation, Xbox, Nintendo, инди-игры, DLC, скидки на игры — ЭТО НЕ ИИ-ХАЛЯВА!), "
+            "еда, кино, сериалы, гаджеты без ИИ, политика, криминал, шутки без пользы;\n"
             "- РЕКЛАМА: банки, магазины, виртуальные карты, VPN, курсы, розыгрыши, чужие каналы/боты;\n"
             "- ДУБЛИКАТ: если пост про то же событие/релиз/раздачу, что и любой пункт в реестре последних 60 тем выше!"
             if filter_ads
@@ -326,8 +340,9 @@ class AIService:
             "5. БЕЗОПАСНЫЕ ТОКЕНЫ: НЕ пиши сырые HTML-теги <tg-emoji> или <a href=\"...\"> — используй ТОЛЬКО переданные токены "
             "[E1], [E2], [EB], [EH1] и [L1]текст[/L1]! Из HTML-тегов используй только <b>, <i>, <u>, <s>, <code>, <pre>, "
             "<blockquote>, <blockquote expandable>, <tg-spoiler> (без Markdown ** или >).\n"
-            "6. РУБРИКА ХАЛЯВА: если в посте речь про халяву по ИИ/IT (бесплатные API-кредиты, гранты, подписки, раздачи, "
-            "промокоды, полностью бесплатный инструмент) — ставь \"is_freebie\": true (сам хэштег #халява не пиши).\n"
+            "6. РУБРИКА ХАЛЯВА: ставь \"is_freebie\": true ТОЛЬКО если речь про халяву по ИИ или вайбкодингу "
+            "(бесплатные API-кредиты, раздача подписок на нейросети, промокоды на ИИ-сервисы, бесплатный доступ к платным LLM). "
+            "Игры из Epic Games / Steam — это НЕ халява канала, их нужно ОТКЛОНЯТЬ (is_rejected: true)! Сам хэштег #халява не пиши.\n"
             "7. ПОЛЕ topic_summary: обязательно напиши в 1 короткое предложение на русском (8–15 слов) суть новости "
             "(кто/что выпустил/сделал и главная цифра/факт) — это используется для точной защиты от дубликатов.\n"
             "8. СТРОГАЯ ОЦЕНКА ВАЖНОСТИ (ai_score от 1 до 10 и ai_category): НЕ завышай оценки! "
@@ -981,16 +996,17 @@ class AIService:
             now = time.monotonic()
             first_err: Exception = RuntimeError("Primary model on cooldown or skipped")
             primary_ready = (not skip_primary) and (self._model_cooldowns.get(primary_model, 0.0) <= now)
+            # 2. Если primary и умные модели временно ответили 503/Timeout — ставим короткий кулдаун (90 сек),
+            #    чтобы при окончании короткой волны перегрузки Google AI бот сразу вернулся на умные модели!
             if primary_ready:
                 try:
                     return await self._call_gemini_single(
-                        session, primary_model, system_prompt, user_text, proxy, use_low_thinking=True, use_json_schema=True, timeout_sec=11.0
+                        session, primary_model, system_prompt, user_text, proxy, use_low_thinking=True, use_json_schema=True, timeout_sec=14.0
                     )
                 except (asyncio.TimeoutError, Exception) as exc:
                     first_err = exc
                     err_lower = str(first_err).lower()
-                    # Ставим зависшую/перегруженную модель на 5-минутный кулдаун, чтобы не тормозить очередь!
-                    cooldown_sec = 600.0 if "429" in err_lower else 300.0
+                    cooldown_sec = 480.0 if "429" in err_lower else 90.0
                     self._model_cooldowns[primary_model] = time.monotonic() + cooldown_sec
                     logger.warning(
                         "Первичная модель %s временно недоступна (%s), кулдаун %.0f сек — переключаемся на резерв...",
@@ -1001,7 +1017,7 @@ class AIService:
                     if "thinking" in err_lower or "schema" in err_lower or "mime" in err_lower:
                         try:
                             return await self._call_gemini_single(
-                                session, primary_model, system_prompt, user_text, proxy, use_low_thinking=False, use_json_schema=False, timeout_sec=11.0
+                                session, primary_model, system_prompt, user_text, proxy, use_low_thinking=False, use_json_schema=False, timeout_sec=14.0
                             )
                         except Exception:
                             pass
@@ -1033,7 +1049,7 @@ class AIService:
                             )
                         except Exception as fb_err2:
                             fb_err = fb_err2
-                    cd = 600.0 if "429" in str(fb_err) else 300.0
+                    cd = 480.0 if "429" in str(fb_err) else 90.0
                     self._model_cooldowns[fb_model] = time.monotonic() + cd
                     logger.warning("Резервная модель %s не сработала (%s), кулдаун %.0f сек", fb_model, type(fb_err).__name__, cd)
                     if "429" not in str(fb_err) or "429" in str(first_err):
@@ -1810,6 +1826,53 @@ class AIService:
 
         out = re.sub(r"\n{3,}", "\n\n", out)
         return out.strip()
+
+    @classmethod
+    def is_programmatic_offtopic(cls, text: str) -> tuple[bool, str]:
+        """
+        Быстрый программный блок-лист очевидного оффтопа (раздачи видеоигр, кино, еда, ставки),
+        если в посте нет ни одного упоминания ИИ / нейросетей / вайбкодинга.
+        Срабатывает ДО обращения к ИИ, страхуя от ошибок лёгких резервных моделей (flash-lite).
+        """
+        plain = cls.strip_html_tags(text).lower()
+        if not plain:
+            return False, ""
+
+        # Если пост явно про ИИ / LLM / вайбкодинг — передаём на оценку ИИ, программно не режем
+        ai_signal_re = re.compile(
+            r"(?:"
+            r"\b(?:ai|llm|gpt|chatgpt|claude|gemini|deepseek|qwen|llama|mistral|grok|openai|anthropic|deepmind|"
+            r"cursor|windsurf|copilot|midjourney|sora|veo|runway|elevenlabs|perplexity|hugging\s*face|mcp|rag|vllm|ollama|open-?source)\b"
+            r"|нейросет|искусственн\w+\s+интеллект|вайбкод|ии-агент|ии-модел|промпт"
+            r")",
+            flags=re.IGNORECASE,
+        )
+        if ai_signal_re.search(plain):
+            return False, ""
+
+        # Раздачи и новости видеоигр (Epic Games, Steam, PS, Xbox, инди-игры и т.д.)
+        gaming_re = re.compile(
+            r"(?:"
+            r"epic\s+games(?:\s+store)?|в\s+steam|отзывов\s+в\s+steam|раздают\s+[\w\s«»\"'—-]{0,40}игр"
+            r"|инди-игр|адвенчур|шутер|экшен-рпг|видеоигр|playstation|ps\s*plus|xbox\s+game\s+pass|nintendo|dota\s*2|cs2|gta\s*(?:5|6|vi|v)"
+            r"|в\s+gog\b|забираем\s+игру|халявн\w+\s+игр"
+            r")",
+            flags=re.IGNORECASE,
+        )
+        if gaming_re.search(plain):
+            return True, "Программный фильтр: оффтоп (видеоигры / раздача игр, не относится к ИИ)"
+
+        # Явный не-ИИ лайфстайл / еда / кино
+        non_ai_re = re.compile(
+            r"(?:"
+            r"\blay'?s\b|чипсы|газировк|бургер|в\s+кинотеатрах|трейлер\s+(?:фильма|сериала)|выходн\w+\s+в\s+госдуме|рабочий\s+календарь"
+            r")",
+            flags=re.IGNORECASE,
+        )
+        if non_ai_re.search(plain):
+            return True, "Программный фильтр: оффтоп (еда/кино/бытовые новости без ИИ)"
+
+        return False, ""
 
     @classmethod
     def is_programmatic_duplicate(

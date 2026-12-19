@@ -44,13 +44,23 @@ async def fetch_reddit_items(
         logger.warning("Ошибка Reddit JSON r/%s: %s", sub, exc)
 
     if not data:
-        return await fetch_rss_items(
-            url=f"https://www.reddit.com/r/{sub}/top/.rss?t=day",
+        # Пробуем официальный RSS на old.reddit.com (www.reddit.com иногда отдаёт 404/403 датацентрам)
+        rss_items = await fetch_rss_items(
+            url=f"https://old.reddit.com/r/{sub}/top/.rss?t=day",
             source_title=source_title,
             web_source_id=web_source_id,
             source_type="reddit",
             max_items=max_items,
         )
+        if not rss_items:
+            rss_items = await fetch_rss_items(
+                url=f"https://www.reddit.com/r/{sub}/.rss",
+                source_title=source_title,
+                web_source_id=web_source_id,
+                source_type="reddit",
+                max_items=max_items,
+            )
+        return rss_items
 
     children = (data.get("data") or {}).get("children") or []
     now = datetime.now(timezone.utc)
