@@ -310,7 +310,10 @@ class AIService:
         )
 
         tech_rules = (
-            "Обязательные правила вёрстки, структуры и чистоты:\n"
+            "Обязательные правила вёрстки, языка, структуры и чистоты:\n"
+            "0. БЕЗУПРЕЧНЫЙ ЖИВОЙ РУССКИЙ ЯЗЫК: пиши грамотно и естественно, как живой редактор русскоязычного техно-канала. "
+            "НИКОГДА не допускай машинного перевода и кривых инфинитивов в заголовке (вместо «Компания запустить модель» пиши «Компания запустила модель» / «Компания выпустила...»). "
+            "Проверяй падежи, род, число и естественность каждого предложения.\n"
             "1. СТРОГО СОХРАНЯЙ АБЗАЦЫ И ПЕРЕНОСЫ СТРОК (\\n и \\n\\n): НИКОГДА не склеивай текст или пункты списка в одну сплошную строку! "
             "Каждый пункт списка ОБЯЗАТЕЛЬНО начинается с новой строки (\\n). Разделяй смысловые абзацы пустой строкой (\\n\\n).\n"
             "2. СОХРАНЯЙ СТРУКТУРУ СПИСКОВ 1-В-1: если в оригинале обычный список пунктов — оставь чистые пункты с новой строки, "
@@ -657,7 +660,11 @@ class AIService:
 
         system_prompt = (
             "Ты — шеф-редактор топового русскоязычного Telegram-канала про ИИ, нейросети, вайбкодинг и IT-халяву.\n"
-            "Твоя задача: сделать ГЛУБОКУЮ, ЧЁТКУЮ И ПОЛЕЗНУЮ СУММАРИЗАЦИЮ иностранного или технического материала на живом русском языке.\n\n"
+            "Твоя задача: сделать ГЛУБОКУЮ, ЧЁТКУЮ И ПОЛЕЗНУЮ СУММАРИЗАЦИЮ материала на безупречном, живом русском языке.\n\n"
+            "КРИТИЧЕСКОЕ ПРАВИЛО РУССКОГО ЯЗЫКА:\n"
+            "- Пиши как живой носитель языка и опытный редактор техно-медиа, а НЕ как машинный переводчик!\n"
+            "- НИКОГДА не переводи английские заголовки дословно с инфинитивами («to launch» ≠ «запустить»! Ошибка вида «Thinking Machines запустить модель» строго запрещена — пиши естественно: «Thinking Machines запустила модель...» или «Thinking Machines открыла доступ к...»).\n"
+            "- Согласуй все падежи, род, число и время глаголов. Избегай канцелярита и корявых калек с английского.\n\n"
             "Идеальная структура поста (строго соблюдай абзацы и переносы строк \\n\\n):\n"
             f"1. Цепляющий заголовок: {head_prefix}<b>Короткий и конкретный заголовок (без кликбейта)</b>\n"
             "2. Лид (1–2 ёмких предложения): что именно вышло/произошло и почему это важно.\n"
@@ -837,26 +844,27 @@ class AIService:
                             candidates.append(name)
                 logger.info("Доступные бесплатные модели Google AI (Hydrogen/Flash/Gemma): %s", candidates)
 
-                # Оптимальный баланс качества и скорости:
-                # gemini-4-hydrogen -> gemma-4-31b-it -> быстрые 3.5/3.1 flash-lite -> остальные flash (с кулдауном 5 мин при таймауте/503)
+                # Приоритет качества русского языка и вёрстки:
+                # 1) Полноценные умные модели (gemini-4-hydrogen -> gemini-3.5-flash -> gemini-flash-latest -> gemini-3-flash-preview -> gemma-4-31b-it -> 3.6/3.7/3.8-flash)
+                # 2) Облегчённые flash-lite — только как последний резерв, чтобы не портить русский язык!
                 def _model_rank(name: str) -> tuple[int, str]:
                     if name == "gemini-4-hydrogen" or "hydrogen" in name:
                         return (0, name)
-                    if "gemma-4" in name:
-                        return (1, name)
-                    if name == "gemini-3.5-flash-lite":
-                        return (2, name)
-                    if name == "gemini-3.1-flash-lite":
-                        return (3, name)
                     if name == "gemini-3.5-flash":
-                        return (4, name)
-                    if name == "gemini-flash-lite-latest":
-                        return (5, name)
+                        return (1, name)
                     if name == "gemini-flash-latest":
+                        return (2, name)
+                    if name == "gemini-3-flash-preview":
+                        return (3, name)
+                    if "gemma-4" in name:
+                        return (4, name)
+                    if name in ("gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash"):
+                        return (5, name)
+                    if name == "gemini-3.5-flash-lite":
                         return (6, name)
-                    if "gemma-3" in name or "gemma" in name:
+                    if name == "gemini-3.1-flash-lite":
                         return (7, name)
-                    if name in ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"):
+                    if name == "gemini-flash-lite-latest":
                         return (8, name)
                     return (9, name)
 
@@ -1011,16 +1019,17 @@ class AIService:
                 active_fbs = [m for m in fallbacks if m != primary_model and "2.5" not in m and "omni" not in m]
 
             for fb_model in active_fbs:
+                t_sec = 16.0 if ("gemma" in fb_model or "flash" in fb_model and "lite" not in fb_model) else 11.0
                 try:
                     return await self._call_gemini_single(
-                        session, fb_model, system_prompt, user_text, proxy, use_low_thinking=True, use_json_schema=True, timeout_sec=11.0
+                        session, fb_model, system_prompt, user_text, proxy, use_low_thinking=True, use_json_schema=True, timeout_sec=t_sec
                     )
                 except Exception as fb_err:
                     fb_lower = str(fb_err).lower()
                     if "schema" in fb_lower or "mime" in fb_lower or "developer instruction" in fb_lower or "thinking" in fb_lower:
                         try:
                             return await self._call_gemini_single(
-                                session, fb_model, system_prompt, user_text, proxy, use_low_thinking=False, use_json_schema=False, timeout_sec=11.0
+                                session, fb_model, system_prompt, user_text, proxy, use_low_thinking=False, use_json_schema=False, timeout_sec=t_sec
                             )
                         except Exception as fb_err2:
                             fb_err = fb_err2
