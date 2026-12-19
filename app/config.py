@@ -37,13 +37,13 @@ DEFAULT_STYLE_PROMPT = (
 )
 
 DEFAULT_WEB_SOURCES: list[dict] = [
-    # Официальные блоги AI-компаний и исследователей (RSS/Atom)
+    # Официальные блоги AI-гигантов (RSS/Atom) — строгий фильтр на реальные релизы
     {
         "source_type": "rss",
         "title": "OpenAI News",
         "url_or_handle": "https://openai.com/news/rss.xml",
         "min_score": 0,
-        "poll_interval_min": 25,
+        "poll_interval_min": 45,
         "enabled": True,
     },
     {
@@ -51,7 +51,7 @@ DEFAULT_WEB_SOURCES: list[dict] = [
         "title": "Google AI Blog",
         "url_or_handle": "https://blog.google/technology/ai/rss/",
         "min_score": 0,
-        "poll_interval_min": 30,
+        "poll_interval_min": 45,
         "enabled": True,
     },
     {
@@ -59,7 +59,7 @@ DEFAULT_WEB_SOURCES: list[dict] = [
         "title": "Hugging Face Blog",
         "url_or_handle": "https://huggingface.co/blog/feed.xml",
         "min_score": 0,
-        "poll_interval_min": 30,
+        "poll_interval_min": 60,
         "enabled": True,
     },
     {
@@ -67,76 +67,76 @@ DEFAULT_WEB_SOURCES: list[dict] = [
         "title": "TechCrunch AI",
         "url_or_handle": "https://techcrunch.com/category/artificial-intelligence/feed/",
         "min_score": 0,
-        "poll_interval_min": 25,
-        "enabled": True,
+        "poll_interval_min": 60,
+        "enabled": False,  # Много бизнес-сплетен — можно включить вручную в меню
     },
-    # Reddit (с фильтром по минимальному рейтингу upvotes)
+    # Reddit (высокий порог upvotes — только реально громкие релизы и вайбкодинг)
     {
         "source_type": "reddit",
         "title": "Reddit r/LocalLLaMA",
         "url_or_handle": "LocalLLaMA",
-        "min_score": 150,
-        "poll_interval_min": 25,
+        "min_score": 300,
+        "poll_interval_min": 45,
         "enabled": True,
     },
     {
         "source_type": "reddit",
         "title": "Reddit r/ClaudeAI",
         "url_or_handle": "ClaudeAI",
-        "min_score": 150,
-        "poll_interval_min": 25,
+        "min_score": 300,
+        "poll_interval_min": 45,
         "enabled": True,
     },
     {
         "source_type": "reddit",
         "title": "Reddit r/cursor",
         "url_or_handle": "cursor",
-        "min_score": 100,
-        "poll_interval_min": 30,
+        "min_score": 200,
+        "poll_interval_min": 60,
         "enabled": True,
     },
     {
         "source_type": "reddit",
         "title": "Reddit r/singularity",
         "url_or_handle": "singularity",
-        "min_score": 250,
-        "poll_interval_min": 30,
-        "enabled": True,
+        "min_score": 500,
+        "poll_interval_min": 60,
+        "enabled": False,  # Слишком много спекуляций — на паузе по умолчанию
     },
-    # Hacker News (Algolia API)
+    # Hacker News (на паузе по умолчанию — много эссе и драм)
     {
         "source_type": "hackernews",
         "title": "Hacker News (AI & Dev)",
         "url_or_handle": "ai_frontpage",
-        "min_score": 120,
-        "poll_interval_min": 25,
-        "enabled": True,
+        "min_score": 250,
+        "poll_interval_min": 60,
+        "enabled": False,
     },
-    # GitHub Trending (AI / Vibe Coding)
+    # GitHub Trending (только быстрорастущие вирусные AI / Vibe Coding репозитории)
     {
         "source_type": "github",
         "title": "GitHub Trending (AI)",
         "url_or_handle": "daily",
-        "min_score": 80,
-        "poll_interval_min": 60,
+        "min_score": 250,
+        "poll_interval_min": 90,
         "enabled": True,
     },
-    # Hugging Face Daily Papers
+    # Hugging Face Daily Papers (на паузе по умолчанию — слишком академические статьи)
     {
         "source_type": "hf_papers",
         "title": "Hugging Face Papers",
         "url_or_handle": "daily_papers",
-        "min_score": 25,
-        "poll_interval_min": 60,
-        "enabled": True,
+        "min_score": 60,
+        "poll_interval_min": 120,
+        "enabled": False,
     },
-    # Bluesky (открытый ATProto API — ведущие AI-инженеры и лаборатории)
+    # Bluesky (только вирусные анонсы топ AI-лидеров)
     {
         "source_type": "bluesky",
         "title": "Bluesky AI Leaders",
         "url_or_handle": "huggingface.bsky.social,karpathy.bsky.social,anthropic.bsky.social",
-        "min_score": 40,
-        "poll_interval_min": 30,
+        "min_score": 80,
+        "poll_interval_min": 60,
         "enabled": True,
     },
 ]

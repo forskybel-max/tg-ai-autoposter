@@ -1263,8 +1263,8 @@ def setup_router(
 
     @router.callback_query(F.data == "menu:cycle_score")
     async def cb_cycle_score(call: CallbackQuery) -> None:
-        curr = int(await db.get_setting("min_ai_score", "6") or "6")
-        nxt = {5: 6, 6: 7, 7: 8, 8: 5}.get(curr, 6)
+        curr = int(await db.get_setting("min_ai_score", "8") or "8")
+        nxt = {6: 7, 7: 8, 8: 9, 9: 6}.get(curr, 8)
         await db.set_setting("min_ai_score", str(nxt))
         text, kb = await render_main_menu_text()
         await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)

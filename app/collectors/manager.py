@@ -123,8 +123,8 @@ class CollectorManager:
                             items = await self._fetch_from_source(ws)
                             processed_new = 0
                             for item in items:
-                                # Максимум 2 новых поста за один цикл опроса одного источника (защита от флуда)
-                                if processed_new >= 2:
+                                # Максимум 1 топовый пост за один цикл опроса источника (без спама в предложку!)
+                                if processed_new >= 1:
                                     break
                                 added = await self.process_raw_item(item, force=False)
                                 if added:
