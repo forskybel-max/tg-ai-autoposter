@@ -1074,13 +1074,13 @@ def setup_router(
                             post_id, target_admin_id=call.from_user.id
                         )
             elif call.message.text is not None:
-                if call.message.text.startswith("🎛"):
+                if call.message.reply_to_message is not None and len(call.message.text) < 140:
                     controls = publisher.build_controls_header(
                         post, len(media_items), has_media, use_media
                     )
                     badge = " · #халява" if new_freebie else ""
                     await call.message.edit_text(
-                        text=f"🎛 {controls}{badge}",
+                        text=f"{controls}{badge}",
                         parse_mode="HTML",
                         reply_markup=new_kb,
                     )

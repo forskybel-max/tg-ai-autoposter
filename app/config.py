@@ -70,14 +70,6 @@ DEFAULT_WEB_SOURCES: list[dict] = [
         "poll_interval_min": 25,
         "enabled": True,
     },
-    {
-        "source_type": "rss",
-        "title": "Simon Willison (AI/LLM)",
-        "url_or_handle": "https://simonwillison.net/atom/everything/",
-        "min_score": 0,
-        "poll_interval_min": 35,
-        "enabled": True,
-    },
     # Reddit (с фильтром по минимальному рейтингу upvotes)
     {
         "source_type": "reddit",
@@ -138,12 +130,12 @@ DEFAULT_WEB_SOURCES: list[dict] = [
         "poll_interval_min": 60,
         "enabled": True,
     },
-    # Bluesky (открытый ATProto API — ведущие AI-инженеры)
+    # Bluesky (открытый ATProto API — ведущие AI-инженеры и лаборатории)
     {
         "source_type": "bluesky",
         "title": "Bluesky AI Leaders",
-        "url_or_handle": "simonwillison.net,huggingface.bsky.social,karpathy.bsky.social",
-        "min_score": 25,
+        "url_or_handle": "huggingface.bsky.social,karpathy.bsky.social,anthropic.bsky.social",
+        "min_score": 40,
         "poll_interval_min": 30,
         "enabled": True,
     },

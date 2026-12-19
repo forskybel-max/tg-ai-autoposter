@@ -121,16 +121,15 @@ class Publisher:
         has_media: bool,
         use_media: bool,
     ) -> str:
-        """Компактная 1-строчная шапка предложки с рейтингом ИИ и медиа."""
-        parts = [f"📥 <b>#{post['id']}</b>", f"<b>{html.escape(post['source_title'])}</b>"]
+        """Чистая и минималистичная 1-строчная шапка предложки без лишних значков."""
+        raw_title = str(post.get("source_title") or "").strip()
+        # Убираем дублирующие ведущие эмодзи из названия источника для аккуратного вида
+        parts = [f"<b>#{post['id']}</b>", f"<b>{html.escape(raw_title)}</b>"]
         ai_score = int(post.get("ai_score") or 0)
         if ai_score > 0:
             parts.append(f"⭐{ai_score}/10")
-        if has_media:
-            parts.append(f"📎{media_count}" + ("" if use_media else " (выкл)"))
-        custom_emoji_cnt = AIService.count_custom_emojis(post.get("rewritten_text", ""))
-        if custom_emoji_cnt > 0:
-            parts.append(f"💎{custom_emoji_cnt}")
+        if has_media and (media_count > 1 or not use_media):
+            parts.append(f"{media_count} медиа" + ("" if use_media else " (выкл)"))
         return " · ".join(parts)
 
     @classmethod
@@ -296,7 +295,7 @@ class Publisher:
                             )
                         await self._send_text_safe(
                             chat_id=admin_id,
-                            text=f"🎛 {controls_header}",
+                            text=controls_header,
                             reply_to_message_id=sent_msgs[0].message_id,
                             reply_markup=keyboard,
                         )

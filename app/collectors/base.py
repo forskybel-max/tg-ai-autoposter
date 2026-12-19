@@ -145,7 +145,9 @@ async def download_web_images(
                     if len(data) < 6_000 or len(data) > 12 * 1024 * 1024:
                         continue
 
-                # Проверяем валидность изображения и минимальные размеры через Pillow
+                # Проверяем dHash ДО сохранения в список — исключаем дубликаты одной и той же картинки с разных CDN!
+                uid = hashlib.md5(url.encode("utf-8")).hexdigest()[:12]
+                out_path = MEDIA_DIR / f"{prefix}_{uid}.jpg"
                 with Image.open(io.BytesIO(data)) as img:
                     w, h = img.size
                     if w < 220 or h < 140:
@@ -157,12 +159,26 @@ async def download_web_images(
                     rgb = img.convert("RGB")
                     if max(w, h) > 1920:
                         rgb.thumbnail((1920, 1920), Image.Resampling.LANCZOS)
-                    uid = hashlib.md5(url.encode("utf-8")).hexdigest()[:12]
-                    out_path = MEDIA_DIR / f"{prefix}_{uid}.jpg"
                     rgb.save(out_path, format="JPEG", quality=88, optimize=True)
 
-                media_items.append({"path": str(out_path), "type": "photo"})
                 dh = compute_image_dhash(out_path)
+                is_visual_dup = False
+                if dh:
+                    for existing_h in hashes:
+                        try:
+                            if (int(dh, 16) ^ int(existing_h, 16)).bit_count() <= 8:
+                                is_visual_dup = True
+                                break
+                        except Exception:
+                            pass
+                if is_visual_dup:
+                    try:
+                        out_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    continue
+
+                media_items.append({"path": str(out_path), "type": "photo"})
                 if dh:
                     hashes.append(dh)
             except Exception as exc:

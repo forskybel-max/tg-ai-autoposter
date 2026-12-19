@@ -236,15 +236,16 @@ class CollectorManager:
             except Exception as exc:
                 logger.debug("ArticleFetcher догрузка не удалась для %s: %s", item.url[:80], exc)
 
-        # Скачиваем до 2 валидных картинок (обложки)
+        # Для статей/RSS/HN/GitHub/HF/Bluesky берём 1 лучшую обложку (чтобы пост всегда был единым без альбома),
+        # для Reddit/X — до 2 уникальных фото (с дедупликацией по dHash!)
+        max_imgs = 2 if item.source_type in ("reddit", "twitter") else 1
         media_items, media_hashes = await download_web_images(
             image_urls,
             prefix=f"web_{item.source_type}",
-            max_images=2,
+            max_images=max_imgs,
         )
 
-        icon = SOURCE_TYPE_ICONS.get(item.source_type, "🌐")
-        display_source = f"{icon} {item.source_title}"
+        display_source = item.source_title.strip()
 
         async with self._ai_semaphore:
             if not force and norm_url and await self.db.is_external_url_processed(norm_url):
