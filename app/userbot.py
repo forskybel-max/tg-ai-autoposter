@@ -784,6 +784,10 @@ class UserbotParser:
                         status="filtered_ad",
                         topic_summary=ai_result.topic_summary,
                         media_hashes=media_hashes,
+                        source_type="telegram",
+                        ai_score=ai_result.ai_score,
+                        ai_category=ai_result.ai_category,
+                        embedding=ai_result.embedding,
                     )
                     post_data = await self.db.get_post(post_id)
                     if post_data:
@@ -802,6 +806,10 @@ class UserbotParser:
                     status="pending",
                     topic_summary=ai_result.topic_summary,
                     media_hashes=media_hashes,
+                    source_type="telegram",
+                    ai_score=ai_result.ai_score,
+                    ai_category=ai_result.ai_category,
+                    embedding=ai_result.embedding,
                 )
                 self._remember_handled(chat_id, msg_ids)
 

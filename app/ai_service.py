@@ -20,6 +20,9 @@ class AIResult:
     rewritten_text: str
     is_freebie: bool = False
     topic_summary: str = ""
+    ai_score: int = 0
+    ai_category: str = ""
+    embedding: list[float] | None = None
 
 
 class AIService:
@@ -176,6 +179,26 @@ class AIService:
                     rewritten_text="",
                 )
 
+        # 2.5 Семантический векторный антидубль (pgvector 768-dim, ловит переводы EN/ZH/RU за 14 дней!)
+        post_embedding: list[float] | None = None
+        if not extra_instruction:
+            plain_for_emb = self.strip_html_tags(precleaned_original)[:1800]
+            if len(plain_for_emb) >= 35:
+                post_embedding = await self.get_embedding(plain_for_emb)
+                if filter_ads and post_embedding:
+                    is_vdup, vdup_reason, _ = await self.db.find_vector_duplicate(
+                        post_embedding, threshold=0.86, days=14
+                    )
+                    if is_vdup:
+                        return AIResult(
+                            is_rejected=True,
+                            reject_reason=vdup_reason,
+                            rewritten_text="",
+                            embedding=post_embedding,
+                        )
+
+        min_ai_score = int(await self.db.get_setting("min_ai_score", "6") or "6")
+
         # 3. Компактный реестр 60 последних тем для смысловой проверки кросс-канальных дублей
         recent_snippets = await self.db.get_recent_post_snippets(limit=60)
         recent_context = ""
@@ -299,7 +322,10 @@ class AIService:
             "6. РУБРИКА ХАЛЯВА: если в посте речь про халяву по ИИ/IT (бесплатные API-кредиты, гранты, подписки, раздачи, "
             "промокоды, полностью бесплатный инструмент) — ставь \"is_freebie\": true (сам хэштег #халява не пиши).\n"
             "7. ПОЛЕ topic_summary: обязательно напиши в 1 короткое предложение на русском (8–15 слов) суть новости "
-            "(кто/что выпустил/сделал и главная цифра/факт) — это используется для точной защиты от дубликатов."
+            "(кто/что выпустил/сделал и главная цифра/факт) — это используется для точной защиты от дубликатов.\n"
+            "8. ОЦЕНКА КАЧЕСТВА (ai_score от 1 до 10 и ai_category): оцени ценность новости для аудитории ИИ/вайбкодинга "
+            "(9–10 = крупный релиз модели/инструмента/крутая халява; 6–8 = полезный инструмент/новость/гайды; "
+            "1–5 = вода, кликбейт, реклама, оффтоп). Категория: ai_news | vibe_coding | freebie | tool | research | offtopic | ad."
         )
 
         system_prompt = (
@@ -315,6 +341,8 @@ class AIService:
             '  "is_rejected": false,\n'
             '  "reject_reason": "",\n'
             '  "is_freebie": false,\n'
+            '  "ai_score": 8,\n'
+            '  "ai_category": "ai_news",\n'
             '  "topic_summary": "Краткая суть новости в 1 предложение на русском",\n'
             '  "rewritten_text": "<b>Заголовок</b>\\n\\nАбзац 1.\\n\\nСписок:\\n[E2] Пункт 1\\n[E2] Пункт 2"\n'
             "}"
@@ -327,8 +355,24 @@ class AIService:
         )
 
         parsed = self._parse_json_response(raw_response, fallback_text=tokenized_original)
+        parsed.embedding = post_embedding
         if parsed.is_rejected:
             return parsed
+        if (
+            filter_ads
+            and not extra_instruction
+            and parsed.ai_score > 0
+            and parsed.ai_score < min_ai_score
+        ):
+            return AIResult(
+                is_rejected=True,
+                reject_reason=f"Низкий рейтинг ИИ (⭐{parsed.ai_score}/10 < порога {min_ai_score})",
+                rewritten_text="",
+                topic_summary=parsed.topic_summary,
+                ai_score=parsed.ai_score,
+                ai_category=parsed.ai_category,
+                embedding=post_embedding,
+            )
 
         # Страховка от оборванного ответа слабой модели (например, <25% длины оригинала или битый обрывок тега)
         cand_vis_len = self.visible_length(parsed.rewritten_text)
@@ -394,7 +438,355 @@ class AIService:
             rewritten_text=cleaned_text,
             is_freebie=parsed.is_freebie or self.has_freebie_tag(cleaned_text),
             topic_summary=topic_summary,
+            ai_score=parsed.ai_score or 7,
+            ai_category=parsed.ai_category or "ai_news",
+            embedding=post_embedding,
         )
+
+    # ------------------------------------------------------------------
+    # Векторные эмбеддинги (768-dim) для pgvector кросс-языкового антидубля
+    # ------------------------------------------------------------------
+
+    async def get_embedding(self, text: str) -> list[float] | None:
+        """
+        Получает 768-мерный семантический вектор текста через бесплатный Google AI Embedding API
+        (gemini-embedding-001 с outputDimensionality=768 -> фоллбэк text-embedding-004).
+        """
+        clean = (text or "").strip()
+        if len(clean) < 15:
+            return None
+        if self.config.ai_provider != "gemini" or "googleapis.com" not in self.config.ai_base_url:
+            return None
+
+        proxy = self._resolve_proxy()
+        snippet = clean[:2000]
+        timeout = aiohttp.ClientTimeout(total=10.0, connect=5.0)
+        models_to_try = ("gemini-embedding-001", "gemini-embedding-2-preview")
+
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                for emb_model in models_to_try:
+                    url = (
+                        f"https://generativelanguage.googleapis.com/v1beta/models/"
+                        f"{emb_model}:embedContent?key={self.config.ai_api_key}"
+                    )
+                    payload: dict = {
+                        "model": f"models/{emb_model}",
+                        "content": {"parts": [{"text": snippet}]},
+                    }
+                    if emb_model == "gemini-embedding-001":
+                        payload["outputDimensionality"] = 768
+                    try:
+                        async with session.post(url, json=payload, proxy=proxy) as resp:
+                            if resp.status != 200:
+                                continue
+                            data = await resp.json()
+                            vals = (data.get("embedding") or {}).get("values")
+                            if isinstance(vals, list) and len(vals) == 768:
+                                return [float(x) for x in vals]
+                    except Exception:
+                        continue
+        except Exception as exc:
+            logger.debug("Не удалось получить векторный эмбеддинг: %s", exc)
+        return None
+
+    # ------------------------------------------------------------------
+    # 2-этапный пайплайн и Глубокая Суммаризация для внешних веб-источников
+    # ------------------------------------------------------------------
+
+    async def evaluate_web_item(
+        self,
+        title: str,
+        excerpt: str,
+        source_label: str,
+        min_score: int = 6,
+    ) -> tuple[bool, int, str, str]:
+        """
+        Этап 1 (быстрый скоринг): оценивает важность внешней новости (1–10),
+        категорию и отсеивает воду/оффтоп/рекламу до глубокой суммаризации.
+        Возвращает (passed, score, category, reject_reason).
+        """
+        sys_prompt = (
+            "Ты — фильтр новостей для русскоязычного Telegram-канала про Искусственный Интеллект (ИИ), "
+            "нейросети, вайбкодинг (Cursor, Claude Code, GitHub AI-инструменты, MCP), ИИ-халяву и AI-технологии.\n"
+            "Оцени материал от 1 до 10 (ai_score):\n"
+            "- 9–10: прорывной релиз модели/инструмента, громкий open-source проект, реально крутая ИИ-халява;\n"
+            "- 7–8: сильный практический инструмент, важная новость ИИ, полезный гайд по вайбкодингу;\n"
+            "- 5–6: нишевая или средняя новость по ИИ;\n"
+            "- 1–4: оффтоп (политика, бизнес без ИИ, обычные гаджеты, игры), вода, кликбейт, реклама, жалобы в комментариях.\n"
+            "Ответь СТРОГО валидным JSON:\n"
+            '{"is_rejected": false, "reject_reason": "", "is_freebie": false, '
+            '"ai_score": 8, "ai_category": "ai_news", "topic_summary": "Суть новости на русском (8-15 слов)", "rewritten_text": ""}'
+        )
+        user_msg = f"Источник: {source_label}\nЗаголовок: {title}\n\nФрагмент:\n{excerpt[:1500]}"
+        try:
+            raw = await self._call_llm(sys_prompt, user_msg)
+            parsed = self._parse_json_response(raw, fallback_text="")
+            score = parsed.ai_score if parsed.ai_score > 0 else (3 if parsed.is_rejected else 7)
+            if parsed.is_rejected or score < min_score:
+                reason = parsed.reject_reason or f"Скоринг ИИ ⭐{score}/10 < порога {min_score}"
+                return False, score, parsed.ai_category or "offtopic", reason
+            return True, score, parsed.ai_category or "ai_news", ""
+        except Exception as exc:
+            logger.warning("Ошибка этапа 1 скоринга (пропускаем к этапу 2): %s", exc)
+            return True, 7, "ai_news", ""
+
+    async def summarize_web_item(
+        self,
+        title: str,
+        raw_text: str,
+        source_url: str,
+        source_label: str,
+        has_media: bool = False,
+        media_hashes: list[str] | None = None,
+        extra_instruction: str = "",
+        force: bool = False,
+    ) -> AIResult:
+        """
+        Этап 2: Глубокий суммаризатор веб-статей, GitHub-репозиториев, Reddit/HN тредов,
+        научных статей и YouTube-роликов в журнальный пост для Telegram на русском языке.
+        """
+        signature = await self.db.get_setting("channel_signature")
+        filter_ads = (await self.db.get_setting("filter_ads", "1")) == "1"
+        min_ai_score = int(await self.db.get_setting("min_ai_score", "6") or "6")
+        emoji_list_bullet = (await self.db.get_setting("emoji_list_bullet", "")).strip()
+        emoji_headline = (await self.db.get_setting("emoji_headline", "")).strip()
+        custom_palette = (await self.db.get_setting("custom_emoji_palette", "")).strip()
+
+        combined_plain = f"{title}\n\n{raw_text}".strip()
+
+        # 1. Программный и векторный антидубль (если не force)
+        post_embedding: list[float] | None = None
+        if not force and not extra_instruction:
+            recent_rows = await self.db.get_recent_posts_for_dedup(limit=150)
+            is_dup, dup_reason = self.is_programmatic_duplicate(
+                f"{combined_plain}\n{source_url}",
+                recent_rows,
+                candidate_hashes=media_hashes,
+            )
+            if is_dup:
+                return AIResult(is_rejected=True, reject_reason=dup_reason, rewritten_text="")
+
+        post_embedding = await self.get_embedding(combined_plain[:1800])
+        if filter_ads and not force and not extra_instruction and post_embedding:
+            is_vdup, vdup_reason, _ = await self.db.find_vector_duplicate(
+                post_embedding, threshold=0.86, days=14
+            )
+            if is_vdup:
+                return AIResult(
+                    is_rejected=True,
+                    reject_reason=vdup_reason,
+                    rewritten_text="",
+                    embedding=post_embedding,
+                )
+
+        # 2. Этап 1 (быстрый скоринг) для автоматических веб-источников (экономит токены и отсеивает мусор)
+        stage1_score = 0
+        if filter_ads and not force and not extra_instruction:
+            passed, stage1_score, stage1_cat, stage1_reason = await self.evaluate_web_item(
+                title=title,
+                excerpt=raw_text[:1500],
+                source_label=source_label,
+                min_score=min_ai_score,
+            )
+            if not passed:
+                return AIResult(
+                    is_rejected=True,
+                    reject_reason=stage1_reason,
+                    rewritten_text="",
+                    ai_score=stage1_score,
+                    ai_category=stage1_cat,
+                    embedding=post_embedding,
+                )
+
+        # 3. Подготовка безопасных токенов для ссылки на первоисточник и фирменных эмодзи
+        emoji_tokens: dict[str, str] = {}
+        link_tokens: dict[str, str] = {}
+        if source_url and source_url.startswith("http"):
+            link_tokens["L1"] = source_url.strip()
+
+        extra_hints: list[str] = []
+        if emoji_list_bullet:
+            b_tags = self.extract_custom_emoji_tags(emoji_list_bullet)
+            if b_tags:
+                emoji_tokens["[EB]"] = b_tags[0]
+                extra_hints.append(f"Маркер списков: ставь [EB] в начале каждого пункта списка с новой строки!")
+        if emoji_headline:
+            h_tags = self.extract_custom_emoji_tags(emoji_headline)
+            if h_tags:
+                emoji_tokens["[EH1]"] = h_tags[0]
+                extra_hints.append("Эмодзи заголовка: начни первую строку с [EH1]!")
+
+        recent_snippets = await self.db.get_recent_post_snippets(limit=50)
+        recent_ctx = ""
+        if recent_snippets and not force:
+            formatted = "\n".join(f"{i + 1}. {s}" for i, s in enumerate(recent_snippets))
+            recent_ctx = (
+                "\nРеестр последних 50 тем (если новость дублирует любую из них — ставь is_rejected: true):\n"
+                f"{formatted}\n"
+            )
+
+        length_rule = (
+            "СТРОГО ПО ДЛИНЕ (есть обложка/картинка): уложи итоговый пост в 650–880 видимых символов "
+            "(чтобы обложка и текст вышли ОДНИМ цельным постом!)."
+            if has_media
+            else "Оптимальная длина: 700–1300 видимых символов — плотная журнальная выжимка без воды."
+        )
+        link_rule = (
+            f"ОБЯЗАТЕЛЬНО вставь ссылку на первоисточник в конце поста в формате [L1]короткий анкор[/L1] "
+            f"(например: [L1]GitHub[/L1], [L1]Подробнее в блоге[/L1], [L1]Читать статью[/L1]). "
+            f"НЕ пиши сырой HTML <a href=...>, используй ТОЛЬКО [L1]...[/L1]!"
+            if "L1" in link_tokens
+            else ""
+        )
+        bullet_symbol = "[EB]" if "[EB]" in emoji_tokens else "•"
+        head_prefix = "[EH1] " if "[EH1]" in emoji_tokens else "⚡️ "
+
+        system_prompt = (
+            "Ты — шеф-редактор топового русскоязычного Telegram-канала про ИИ, нейросети, вайбкодинг и IT-халяву.\n"
+            "Твоя задача: сделать ГЛУБОКУЮ, ЧЁТКУЮ И ПОЛЕЗНУЮ СУММАРИЗАЦИЮ иностранного или технического материала на живом русском языке.\n\n"
+            "Идеальная структура поста (строго соблюдай абзацы и переносы строк \\n\\n):\n"
+            f"1. Цепляющий заголовок: {head_prefix}<b>Короткий и конкретный заголовок (без кликбейта)</b>\n"
+            "2. Лид (1–2 ёмких предложения): что именно вышло/произошло и почему это важно.\n"
+            f"3. Главные факты, цифры и фичи (3–5 пунктов, КАЖДЫЙ с новой строки через «{bullet_symbol} »): без воды, только конкретика, метрики, возможности или цены.\n"
+            "4. Практический вывод / как попробовать + ссылка на первоисточник.\n\n"
+            "Технические правила:\n"
+            "- Используй ТОЛЬКО Telegram HTML: <b>, <i>, <code>, <blockquote> (без Markdown ** и без сырых <a href> / <tg-emoji>).\n"
+            "- Если это бесплатный инструмент, open-source проект, бесплатные API-кредиты или раздача — ставь \"is_freebie\": true (сам хэштег #халява не пиши).\n"
+            "- Переводи все термины грамотно (не переводи устоявшиеся названия моделей/инструментов вроде Claude Code, Cursor, MCP, RAG, LoRA, Open Source).\n"
+            f"- {length_rule}\n"
+            f"- {link_rule}\n"
+            + ("\n".join(extra_hints) + "\n" if extra_hints else "")
+            + (f"\nДополнительное пожелание редактора: {extra_instruction}\n" if extra_instruction else "")
+            + recent_ctx
+            + "\nОтветь СТРОГО валидным JSON-объектом:\n"
+            "{\n"
+            '  "is_rejected": false,\n'
+            '  "reject_reason": "",\n'
+            '  "is_freebie": false,\n'
+            '  "ai_score": 8,\n'
+            '  "ai_category": "ai_news",\n'
+            '  "topic_summary": "Краткая суть новости в 1 предложение на русском",\n'
+            '  "rewritten_text": "<b>Заголовок</b>\\n\\nСуть новости.\\n\\n• Факт 1\\n• Факт 2\\n\\n[L1]Источник[/L1]"\n'
+            "}"
+        )
+
+        user_payload = (
+            f"Источник: {source_label}\n"
+            f"Заголовок: {title}\n"
+            f"URL: {source_url}\n\n"
+            f"Материал для суммаризации:\n{raw_text[:6000]}"
+        )
+        raw_response = await self._call_llm(system_prompt=system_prompt, user_text=user_payload)
+        parsed = self._parse_json_response(raw_response, fallback_text=title)
+        parsed.embedding = post_embedding
+
+        final_score = parsed.ai_score or stage1_score or 7
+        if parsed.is_rejected and not force:
+            return parsed
+        if filter_ads and not force and not extra_instruction and final_score < min_ai_score:
+            return AIResult(
+                is_rejected=True,
+                reject_reason=f"Низкий рейтинг ИИ (⭐{final_score}/10 < порога {min_ai_score})",
+                rewritten_text="",
+                topic_summary=parsed.topic_summary,
+                ai_score=final_score,
+                ai_category=parsed.ai_category,
+                embedding=post_embedding,
+            )
+
+        detokenized = self._detokenize_special_tags(parsed.rewritten_text, emoji_tokens, link_tokens)
+        cleaned = self._sanitize_html_and_links(detokenized)
+        # Если ссылка на первоисточник потерялась — аккуратно добавляем её в конец
+        if source_url and source_url.startswith("http") and source_url not in cleaned and "<a href=" not in cleaned:
+            safe_u = source_url.replace('"', "%22")
+            cleaned = f'{cleaned}\n\n🔗 <a href="{safe_u}">Первоисточник</a>'.strip()
+
+        cleaned = self._restore_dropped_custom_emojis(
+            cleaned,
+            "",
+            palette=custom_palette,
+            emoji_list_bullet=emoji_list_bullet,
+            emoji_headline=emoji_headline,
+        )
+        cleaned = self._normalize_post_layout(cleaned)
+
+        if parsed.is_freebie or self.has_freebie_tag(cleaned):
+            cleaned = self.set_freebie_tag(cleaned, enabled=True)
+
+        if signature and signature.strip():
+            cleaned = f"{cleaned}\n\n{signature.strip()}".strip()
+
+        topic_summary = parsed.topic_summary.strip() or title[:180]
+        return AIResult(
+            is_rejected=False,
+            reject_reason="",
+            rewritten_text=cleaned,
+            is_freebie=parsed.is_freebie or self.has_freebie_tag(cleaned),
+            topic_summary=topic_summary,
+            ai_score=final_score,
+            ai_category=parsed.ai_category or "ai_news",
+            embedding=post_embedding,
+        )
+
+    async def generate_daily_digest(self, posts: list[dict]) -> str:
+        """Собирает структурированный «Дайджест дня в мире ИИ» из лучших постов за последние 24 часа."""
+        signature = await self.db.get_setting("channel_signature")
+        emoji_list_bullet = (await self.db.get_setting("emoji_list_bullet", "")).strip()
+        emoji_headline = (await self.db.get_setting("emoji_headline", "")).strip()
+
+        items_text: list[str] = []
+        link_tokens: dict[str, str] = {}
+        for idx, p in enumerate(posts[:10], start=1):
+            topic = (p.get("topic_summary") or "").strip()
+            body_plain = self.strip_html_tags(p.get("rewritten_text") or "")[:360]
+            ext_url = (p.get("external_url") or "").strip()
+            link_hint = ""
+            if ext_url.startswith("http"):
+                tok = f"L{len(link_tokens) + 1}"
+                link_tokens[tok] = ext_url
+                link_hint = f" (ссылка: [{tok}]источник[/{tok}])"
+            items_text.append(
+                f"{idx}. [⭐{p.get('ai_score', 7)}/10 | {p.get('source_title', '')}] {topic or body_plain[:160]}{link_hint}\n"
+                f"   Детали: {body_plain}"
+            )
+
+        emoji_tokens: dict[str, str] = {}
+        bullet_sym = "•"
+        head_sym = "📰 "
+        b_tags = self.extract_custom_emoji_tags(emoji_list_bullet)
+        if b_tags:
+            emoji_tokens["[EB]"] = b_tags[0]
+            bullet_sym = "[EB]"
+        h_tags = self.extract_custom_emoji_tags(emoji_headline)
+        if h_tags:
+            emoji_tokens["[EH1]"] = h_tags[0]
+            head_sym = "[EH1] "
+
+        sys_prompt = (
+            "Ты — шеф-редактор Telegram-канала про ИИ, нейросети и вайбкодинг.\n"
+            "Собери краткий, динамичный и супер-полезный «Дайджест дня» из 5–7 самых важных новостей ниже.\n"
+            "Формат:\n"
+            f"{head_sym}<b>Главное в мире ИИ за сегодня</b>\n\n"
+            f"{bullet_sym} <b>Короткая суть новости 1</b> — 1–2 предложения с цифрами/пользой.\n"
+            f"{bullet_sym} <b>Короткая суть новости 2</b> — ...\n\n"
+            "Правила:\n"
+            "- Убирай дубли, объединяй похожие темы.\n"
+            "- Каждый пункт с новой строки, между пунктами пустая строка.\n"
+            "- Если для новости дан токен ссылки [L1]...[/L1], аккуратно встрой его в текст пункта.\n"
+            "- Используй ТОЛЬКО Telegram HTML (<b>, <i>, <code>), без Markdown. Общая длина до 2200 символов.\n"
+            "Ответь СТРОГО валидным JSON:\n"
+            '{"is_rejected": false, "reject_reason": "", "is_freebie": false, "ai_score": 9, '
+            '"ai_category": "ai_news", "topic_summary": "Ежедневный дайджест главных новостей ИИ", "rewritten_text": "..."}'
+        )
+        raw = await self._call_llm(sys_prompt, "Новости за последние 24 часа:\n\n" + "\n\n".join(items_text))
+        parsed = self._parse_json_response(raw, fallback_text="")
+        detok = self._detokenize_special_tags(parsed.rewritten_text, emoji_tokens, link_tokens)
+        cleaned = self._sanitize_html_and_links(detok)
+        cleaned = self._normalize_post_layout(cleaned)
+        if signature and signature.strip():
+            cleaned = f"{cleaned}\n\n{signature.strip()}".strip()
+        return cleaned
 
     def _resolve_proxy(self) -> str | None:
         if self.config.ai_proxy:
@@ -494,6 +886,8 @@ class AIService:
                     "is_rejected": {"type": "BOOLEAN"},
                     "reject_reason": {"type": "STRING"},
                     "is_freebie": {"type": "BOOLEAN"},
+                    "ai_score": {"type": "INTEGER"},
+                    "ai_category": {"type": "STRING"},
                     "topic_summary": {"type": "STRING"},
                     "rewritten_text": {"type": "STRING"},
                 },
@@ -501,6 +895,8 @@ class AIService:
                     "is_rejected",
                     "reject_reason",
                     "is_freebie",
+                    "ai_score",
+                    "ai_category",
                     "topic_summary",
                     "rewritten_text",
                 ],
@@ -711,12 +1107,19 @@ class AIService:
             try:
                 obj = json.loads(cleaned, strict=strict)
                 if isinstance(obj, dict):
+                    raw_score = obj.get("ai_score", 0)
+                    try:
+                        score_int = max(0, min(10, int(raw_score)))
+                    except Exception:
+                        score_int = 0
                     return AIResult(
                         is_rejected=bool(obj.get("is_rejected", False)),
                         reject_reason=str(obj.get("reject_reason", "")),
                         rewritten_text=str(obj.get("rewritten_text", "")).strip(),
                         is_freebie=bool(obj.get("is_freebie", False)),
                         topic_summary=str(obj.get("topic_summary", "")).strip(),
+                        ai_score=score_int,
+                        ai_category=str(obj.get("ai_category", "")).strip(),
                     )
             except Exception:
                 pass
@@ -724,14 +1127,18 @@ class AIService:
         # 2. Аварийное извлечение полей (если модель оставила неэкранированные кавычки внутри rewritten_text)
         m_rej = re.search(r'"is_rejected"\s*:\s*(true|false)', cleaned, flags=re.IGNORECASE)
         m_free = re.search(r'"is_freebie"\s*:\s*(true|false)', cleaned, flags=re.IGNORECASE)
+        m_score = re.search(r'"ai_score"\s*:\s*(\d{1,2})', cleaned, flags=re.IGNORECASE)
+        m_cat = re.search(r'"ai_category"\s*:\s*"([^"]*)"', cleaned, flags=re.IGNORECASE)
         m_reason = re.search(r'"reject_reason"\s*:\s*"((?:[^"\\]|\\.)*)"', cleaned, flags=re.DOTALL)
         m_topic = re.search(r'"topic_summary"\s*:\s*"((?:[^"\\]|\\.)*)"', cleaned, flags=re.DOTALL)
         m_rt = re.search(r'"rewritten_text"\s*:\s*"', cleaned)
+        score_fallback = max(0, min(10, int(m_score.group(1)))) if m_score else 0
+        cat_fallback = m_cat.group(1).strip() if m_cat else ""
 
         if m_rt:
             tail = cleaned[m_rt.end():]
             next_key = re.search(
-                r'"\s*,\s*"(?:is_rejected|reject_reason|is_freebie|topic_summary)"\s*:',
+                r'"\s*,\s*"(?:is_rejected|reject_reason|is_freebie|ai_score|ai_category|topic_summary)"\s*:',
                 tail,
             )
             if next_key:
@@ -751,6 +1158,8 @@ class AIService:
                     rewritten_text=decoded_text,
                     is_freebie=(m_free.group(1).lower() == "true") if m_free else False,
                     topic_summary=cls._decode_json_string_fragment(m_topic.group(1)) if m_topic else "",
+                    ai_score=score_fallback,
+                    ai_category=cat_fallback,
                 )
 
         # 3. Если ИИ вернул вообще не JSON, но там нет обрывков JSON-ключей — берём текст; иначе — оригинал!
@@ -762,6 +1171,8 @@ class AIService:
                 rewritten_text=fallback_text.strip(),
                 is_freebie=(m_free.group(1).lower() == "true") if m_free else False,
                 topic_summary=cls._decode_json_string_fragment(m_topic.group(1)) if m_topic else "",
+                ai_score=score_fallback,
+                ai_category=cat_fallback,
             )
 
         return AIResult(

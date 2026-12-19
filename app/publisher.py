@@ -28,14 +28,28 @@ def build_moderation_keyboard(
     use_media: bool,
     is_freebie: bool = False,
 ) -> InlineKeyboardMarkup:
-    """Формирует инлайн-клавиатуру для поста в предложке."""
+    """Формирует инлайн-клавиатуру для поста в предложке (с очередью и 1-клик редактурой)."""
     freebie_label = "✅ #халява" if is_freebie else "🏷 + #халява"
     rows = [
         [
             InlineKeyboardButton(
-                text="✅ Опубликовать в канал",
+                text="✅ Сейчас",
                 callback_data=f"pub:approve:{post_id}",
-            )
+            ),
+            InlineKeyboardButton(
+                text="⏰ В очередь",
+                callback_data=f"pub:schedule:{post_id}",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="⚡ Короче",
+                callback_data=f"pub:shorter:{post_id}",
+            ),
+            InlineKeyboardButton(
+                text="📚 Подробнее",
+                callback_data=f"pub:longer:{post_id}",
+            ),
         ],
         [
             InlineKeyboardButton(
@@ -107,8 +121,11 @@ class Publisher:
         has_media: bool,
         use_media: bool,
     ) -> str:
-        """Компактная 1-строчная шапка предложки (~35–55 символов вместо 165)."""
+        """Компактная 1-строчная шапка предложки с рейтингом ИИ и медиа."""
         parts = [f"📥 <b>#{post['id']}</b>", f"<b>{html.escape(post['source_title'])}</b>"]
+        ai_score = int(post.get("ai_score") or 0)
+        if ai_score > 0:
+            parts.append(f"⭐{ai_score}/10")
         if has_media:
             parts.append(f"📎{media_count}" + ("" if use_media else " (выкл)"))
         custom_emoji_cnt = AIService.count_custom_emojis(post.get("rewritten_text", ""))

@@ -24,7 +24,7 @@ DEFAULT_STYLE_PROMPT = (
     "сохрани его пункты чистыми, НЕ придумывай от себя жирные подзаголовки в начале пунктов. Не оборачивай концовку в <blockquote>, "
     "если в оригинале не было цитаты.\n"
     "2. ВЫРЕЗАЙ ЛЮБУЮ ВСТРОЕННУЮ РЕКЛАМУ И ПОДПИСИ ДОНОРОВ: полностью удаляй названия чужих каналов в конце поста "
-    "(например, «🙂 Не баг, а фича», «КиберТопор», «Бэкдор» и их фирменный смайлик перед названием), а также встроенные "
+    "(например, «🙂 Не баг, а фича», «КиберТопор», «Бэкдор», «иишко» и их фирменный смайлик перед названием), а также встроенные "
     "рекламные вставки магазинов/спонсоров (например, «а для клиентов ЛАЧУГИ ничего не изменится» и ссылки на магазины).\n"
     "3. ВЫРЕЗАЙ ОБЩЕНИЕ АВТОРА С АУДИТОРИЕЙ: полностью удаляй выпрашивание реакций/комментариев и личные обещания автора донора "
     "(«50 реакций и я делаю подборку», «Ставьте 🔥», «Пишите в комментах», «Завтра выложу 2 часть»).\n"
@@ -35,6 +35,119 @@ DEFAULT_STYLE_PROMPT = (
     "6. Используй ТОЛЬКО HTML-теги Telegram (<b>, <i>, <u>, <s>, <code>, <pre>, <blockquote>, <blockquote expandable>, "
     "<tg-spoiler>, <a href=\"...\">, <tg-emoji emoji-id=\"...\">), без Markdown."
 )
+
+DEFAULT_WEB_SOURCES: list[dict] = [
+    # Официальные блоги AI-компаний и исследователей (RSS/Atom)
+    {
+        "source_type": "rss",
+        "title": "OpenAI News",
+        "url_or_handle": "https://openai.com/news/rss.xml",
+        "min_score": 0,
+        "poll_interval_min": 25,
+        "enabled": True,
+    },
+    {
+        "source_type": "rss",
+        "title": "Google AI Blog",
+        "url_or_handle": "https://blog.google/technology/ai/rss/",
+        "min_score": 0,
+        "poll_interval_min": 30,
+        "enabled": True,
+    },
+    {
+        "source_type": "rss",
+        "title": "Hugging Face Blog",
+        "url_or_handle": "https://huggingface.co/blog/feed.xml",
+        "min_score": 0,
+        "poll_interval_min": 30,
+        "enabled": True,
+    },
+    {
+        "source_type": "rss",
+        "title": "TechCrunch AI",
+        "url_or_handle": "https://techcrunch.com/category/artificial-intelligence/feed/",
+        "min_score": 0,
+        "poll_interval_min": 25,
+        "enabled": True,
+    },
+    {
+        "source_type": "rss",
+        "title": "Simon Willison (AI/LLM)",
+        "url_or_handle": "https://simonwillison.net/atom/everything/",
+        "min_score": 0,
+        "poll_interval_min": 35,
+        "enabled": True,
+    },
+    # Reddit (с фильтром по минимальному рейтингу upvotes)
+    {
+        "source_type": "reddit",
+        "title": "Reddit r/LocalLLaMA",
+        "url_or_handle": "LocalLLaMA",
+        "min_score": 150,
+        "poll_interval_min": 25,
+        "enabled": True,
+    },
+    {
+        "source_type": "reddit",
+        "title": "Reddit r/ClaudeAI",
+        "url_or_handle": "ClaudeAI",
+        "min_score": 150,
+        "poll_interval_min": 25,
+        "enabled": True,
+    },
+    {
+        "source_type": "reddit",
+        "title": "Reddit r/cursor",
+        "url_or_handle": "cursor",
+        "min_score": 100,
+        "poll_interval_min": 30,
+        "enabled": True,
+    },
+    {
+        "source_type": "reddit",
+        "title": "Reddit r/singularity",
+        "url_or_handle": "singularity",
+        "min_score": 250,
+        "poll_interval_min": 30,
+        "enabled": True,
+    },
+    # Hacker News (Algolia API)
+    {
+        "source_type": "hackernews",
+        "title": "Hacker News (AI & Dev)",
+        "url_or_handle": "ai_frontpage",
+        "min_score": 120,
+        "poll_interval_min": 25,
+        "enabled": True,
+    },
+    # GitHub Trending (AI / Vibe Coding)
+    {
+        "source_type": "github",
+        "title": "GitHub Trending (AI)",
+        "url_or_handle": "daily",
+        "min_score": 80,
+        "poll_interval_min": 60,
+        "enabled": True,
+    },
+    # Hugging Face Daily Papers
+    {
+        "source_type": "hf_papers",
+        "title": "Hugging Face Papers",
+        "url_or_handle": "daily_papers",
+        "min_score": 25,
+        "poll_interval_min": 60,
+        "enabled": True,
+    },
+    # Bluesky (открытый ATProto API — ведущие AI-инженеры)
+    {
+        "source_type": "bluesky",
+        "title": "Bluesky AI Leaders",
+        "url_or_handle": "simonwillison.net,huggingface.bsky.social,karpathy.bsky.social",
+        "min_score": 25,
+        "poll_interval_min": 30,
+        "enabled": True,
+    },
+]
 
 
 @dataclass
@@ -58,6 +171,11 @@ class Config:
     tg_string_session: str = ""  # Опциональная строковая сессия Telethon-парсера (твинка) для облака
     tg_publisher_session_name: str = ""  # Сессия аккаунта с Premium (основы) только для публикации в канал
     tg_publisher_string_session: str = ""  # Опциональная строковая сессия Premium-публикатора для облака
+
+    # База данных (Supabase Postgres URL; если не задан — локальная SQLite)
+    database_url: str = ""
+    # Опциональный X/Twitter Bearer Token для официального API
+    x_bearer_token: str = ""
 
     # Лимиты медиа (Bot API позволяет отправлять файлы до 50 МБ)
     max_media_size_mb: int = 45
@@ -161,5 +279,7 @@ def load_config() -> Config:
         ai_model=ai_model,
         ai_base_url=ai_base_url.rstrip("/"),
         ai_proxy=os.getenv("AI_PROXY", "").strip(),
+        database_url=os.getenv("DATABASE_URL", "").strip(),
+        x_bearer_token=os.getenv("X_BEARER_TOKEN", "").strip(),
         max_media_size_mb=max_media_mb,
     )

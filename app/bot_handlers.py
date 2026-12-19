@@ -1,11 +1,13 @@
+from datetime import datetime, timedelta, timezone
 import html
 import json
 import logging
 import re
 from pathlib import Path
+from typing import Any
 
 from aiogram import BaseMiddleware, F, Router
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -17,8 +19,9 @@ from aiogram.types import (
 )
 
 from app.ai_service import AIService
+from app.collectors.base import SOURCE_TYPE_ICONS
 from app.config import Config, DEFAULT_STYLE_PROMPT
-from app.database import Database
+from app.database import Database, stable_int64_hash
 from app.publisher import Publisher, build_moderation_keyboard
 from app.userbot import PremiumPublisherClient, UserbotParser
 
@@ -34,6 +37,7 @@ class AdminStates(StatesGroup):
     waiting_for_pub_2fa = State()
     waiting_for_ai_key = State()
     waiting_for_source = State()
+    waiting_for_web_source = State()
     waiting_for_style_prompt = State()
     waiting_for_signature = State()
     waiting_for_emoji_palette = State()
@@ -68,6 +72,7 @@ def setup_router(
     publisher: Publisher,
     userbot: UserbotParser,
     premium_publisher: PremiumPublisherClient | None = None,
+    collectors: Any = None,
 ) -> Router:
     router = Router()
     router.message.middleware(AdminOnlyMiddleware(config.admin_ids))
@@ -76,6 +81,11 @@ def setup_router(
     async def render_main_menu_text() -> tuple[str, InlineKeyboardMarkup]:
         sources = await db.get_sources()
         active_count = sum(1 for s in sources if s["enabled"])
+        web_sources = await db.get_web_sources()
+        web_active = sum(1 for w in web_sources if w["enabled"])
+        web_global = (await db.get_setting("web_collectors_enabled", "1")) == "1"
+        sched_posts = await db.get_scheduled_posts()
+        min_score = int(await db.get_setting("min_ai_score", "6") or "6")
         filter_ads = (await db.get_setting("filter_ads", "1")) == "1"
         auto_pub = (await db.get_setting("auto_publish", "0")) == "1"
         sig = await db.get_setting("channel_signature", "")
@@ -101,26 +111,30 @@ def setup_router(
         )
 
         mode_str = "⚡ Автопилот (сразу в канал)" if auto_pub else "🛡 Предложка (с одобрением)"
-        ads_str = "✅ Включен" if filter_ads else "❌ Выключен"
+        ads_str = f"✅ Включен (порог ⭐≥{min_score}/10)" if filter_ads else "❌ Выключен"
         sig_str = "Установлена" if sig.strip() else "Нет"
         pal_str = f"{palette_cnt} шт." if palette_cnt > 0 else "Только из доноров"
+        web_state = f"{web_active}/{len(web_sources)}" + ("" if web_global else " ⏸")
 
         text = (
-            "🤖 <b>Панель управления AI-Автопостером</b>\n\n"
-            f"🕵️ <b>Парсер (Твинк):</b> {ub_label}\n"
-            f"💎 <b>Публикатор (Premium-основа):</b> {pub_label}\n"
-            f"✨ <b>Фирменные Premium-эмодзи:</b> {pal_str}\n"
+            "🤖 <b>AI Media Engine 2.0 — Панель управления</b>\n\n"
+            f"🕵️ <b>ТГ-Парсер:</b> {ub_label}\n"
+            f"💎 <b>Premium-публикатор:</b> {pub_label}\n"
+            f"✨ <b>Фирменные эмодзи:</b> {pal_str}\n"
             f"🎯 <b>Целевой канал:</b> <code>{config.target_channel}</code>\n"
             f"🧠 <b>Нейросеть:</b> <code>{config.ai_provider} / {config.ai_model}</code>\n"
-            f"📡 <b>Каналов-доноров:</b> {active_count} активных (всего {len(sources)})\n"
-            f"⚙️ <b>Режим публикации:</b> {mode_str}\n"
-            f"🧹 <b>Фильтр рекламы и дублей:</b> {ads_str}\n"
-            f"✍️ <b>Подпись канала:</b> {sig_str}"
+            f"🗄 <b>База данных:</b> <code>{db.backend_name}</code>\n"
+            f"📢 <b>ТГ-доноры:</b> {active_count}/{len(sources)} · 🌐 <b>Веб-источники:</b> {web_state}\n"
+            f"⏰ <b>В очереди постинга:</b> {len(sched_posts)} шт.\n"
+            f"⚙️ <b>Режим:</b> {mode_str}\n"
+            f"🧹 <b>Фильтр & Скоринг:</b> {ads_str}\n"
+            f"✍️ <b>Подпись канала:</b> {sig_str}\n\n"
+            "💡 <i>Отправьте боту любую ссылку (статья, GitHub, X/Twitter, YouTube) — и я сразу сделаю выжимку с обложкой!</i>"
         )
         if not is_ub_auth:
             text += (
                 "\n\n⚠️ <b>Внимание:</b> нажмите кнопку <b>«🔑 Войти в Userbot»</b> ниже, "
-                "чтобы подключить аккаунт для чтения каналов!"
+                "чтобы подключить аккаунт для чтения Telegram-каналов!"
             )
 
         rows: list[list[InlineKeyboardButton]] = []
@@ -137,19 +151,38 @@ def setup_router(
             [
                 [
                     InlineKeyboardButton(
-                        text="➕ Добавить канал-донор", callback_data="menu:add_src"
+                        text="➕ Добавить ТГ-канал", callback_data="menu:add_src"
                     ),
                     InlineKeyboardButton(
-                        text=f"📋 Источники ({len(sources)})",
+                        text=f"📢 ТГ-каналы ({len(sources)})",
                         callback_data="menu:list_src",
                     ),
                 ],
                 [
                     InlineKeyboardButton(
+                        text=f"🌐 Веб-источники ({web_active}/{len(web_sources)})",
+                        callback_data="menu:web_src",
+                    ),
+                    InlineKeyboardButton(
+                        text=f"⏰ Очередь ({len(sched_posts)})",
+                        callback_data="menu:queue",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="📰 Дайджест дня", callback_data="menu:digest"
+                    ),
+                    InlineKeyboardButton(
+                        text=f"🎯 Порог ИИ: ≥{min_score}/10",
+                        callback_data="menu:cycle_score",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
                         text=(
-                            "💎 Premium-основа (Подключена)"
+                            "💎 Premium-основа ✅"
                             if is_pub_auth
-                            else "💎 Подключить Premium-основу"
+                            else "💎 Подключить Premium"
                         ),
                         callback_data="menu:pub_login",
                     ),
@@ -168,7 +201,7 @@ def setup_router(
                 ],
                 [
                     InlineKeyboardButton(
-                        text=f"🧹 Анти-реклама: {'ВКЛ' if filter_ads else 'ВЫКЛ'}",
+                        text=f"🧹 Фильтр: {'ВКЛ' if filter_ads else 'ВЫКЛ'}",
                         callback_data="menu:toggle_ads",
                     ),
                     InlineKeyboardButton(
@@ -178,15 +211,11 @@ def setup_router(
                 ],
                 [
                     InlineKeyboardButton(
-                        text="🧠 Сменить ИИ / Ключ (OpenRouter без VPN)",
-                        callback_data="menu:ai_key",
-                    )
-                ],
-                [
+                        text="🧠 Сменить ИИ / Ключ", callback_data="menu:ai_key"
+                    ),
                     InlineKeyboardButton(
-                        text="☁️ Экспорт сессий (для деплоя в облако)",
-                        callback_data="menu:export_session",
-                    )
+                        text="☁️ Экспорт сессий", callback_data="menu:export_session"
+                    ),
                 ],
             ]
         )
@@ -1230,8 +1259,476 @@ def setup_router(
         await call.message.delete()
         await call.answer("Действие отменено")
 
+    # --- Новые возможности 2.0: Очередь постинга, 1-клик редактура, Веб-источники, Дайджест, Суммаризатор ссылок ---
+
+    @router.callback_query(F.data == "menu:cycle_score")
+    async def cb_cycle_score(call: CallbackQuery) -> None:
+        curr = int(await db.get_setting("min_ai_score", "6") or "6")
+        nxt = {5: 6, 6: 7, 7: 8, 8: 5}.get(curr, 6)
+        await db.set_setting("min_ai_score", str(nxt))
+        text, kb = await render_main_menu_text()
+        await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+        await call.answer(f"Порог качества ИИ установлен: ≥{nxt}/10")
+
+    @router.callback_query(F.data.startswith("pub:schedule:"))
+    async def cb_schedule_post(call: CallbackQuery) -> None:
+        post_id = int(call.data.split(":")[2])
+        post = await db.get_post(post_id)
+        if not post:
+            await call.answer("Пост не найден", show_alert=True)
+            return
+        if post["status"] == "published":
+            await call.answer("Этот пост уже опубликован!", show_alert=True)
+            return
+
+        slot_utc = await db.get_next_schedule_slot()
+        await db.schedule_post(post_id, slot_utc)
+        msk = slot_utc.astimezone(timezone(timedelta(hours=3)))
+        slot_str = msk.strftime("%d.%m в %H:%M МСК")
+        done_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text=f"⏰ В очереди на {slot_str}",
+                        callback_data="menu:queue",
+                    )
+                ]
+            ]
+        )
+        await call.message.edit_reply_markup(reply_markup=done_kb)
+        await call.answer(f"⏰ Пост #{post_id} запланирован на {slot_str}!")
+
+    @router.callback_query(F.data.startswith(("pub:shorter:", "pub:longer:")))
+    async def cb_quick_rewrite(call: CallbackQuery) -> None:
+        parts = call.data.split(":")
+        mode = parts[1]
+        post_id = int(parts[2])
+        post = await db.get_post(post_id)
+        if not post:
+            await call.answer("Пост не найден", show_alert=True)
+            return
+
+        is_shorter = mode == "shorter"
+        await call.answer("⚡ Сокращаю пост..." if is_shorter else "📚 Раскрываю подробнее...")
+        instruction = (
+            "Сделай пост максимально сжатым, динамичным и ёмким (в 1.8–2 раза короче, до 450 символов), "
+            "оставь только самый главный факт, ключевые цифры и ссылку."
+            if is_shorter
+            else "Раскрой материал чуть подробнее и глубже: добавь больше конкретики, деталей и пользы из исходника, "
+            "сохранив чёткие абзацы и списки (если есть медиа — строго до 900 символов)."
+        )
+        try:
+            has_media = bool(post["use_media"] and post["media_items"])
+            if post.get("source_type", "telegram") != "telegram":
+                ai_res = await ai.summarize_web_item(
+                    title=post.get("topic_summary") or post["source_title"],
+                    raw_text=post["original_text"],
+                    source_url=post.get("external_url") or "",
+                    source_label=post["source_title"],
+                    has_media=has_media,
+                    extra_instruction=instruction,
+                    force=True,
+                )
+            else:
+                ai_res = await ai.process_post(
+                    original_text=post["original_text"],
+                    has_media=has_media,
+                    extra_instruction=instruction,
+                    source_title=post["source_title"],
+                )
+            if ai_res.rewritten_text:
+                await db.update_post_text(post_id, ai_res.rewritten_text)
+            await publisher.send_to_moderation(post_id, target_admin_id=call.from_user.id)
+        except Exception as exc:
+            logger.exception("Ошибка быстрой перегенерации (%s) поста #%s: %s", mode, post_id, exc)
+            await call.message.answer(
+                f"❌ Ошибка ИИ при обновлении поста #{post_id}: <code>{html.escape(str(exc)[:300])}</code>",
+                parse_mode="HTML",
+            )
+
+    # --- Управление очередью отложенного постинга ---
+
+    async def _render_queue_screen() -> tuple[str, InlineKeyboardMarkup]:
+        sched = await db.get_scheduled_posts()
+        interval_h = int(await db.get_setting("schedule_interval_hours", "2") or "2")
+        start_h = int(await db.get_setting("schedule_start_hour", "9") or "9")
+        end_h = int(await db.get_setting("schedule_end_hour", "23") or "23")
+        msk_tz = timezone(timedelta(hours=3))
+
+        lines = [
+            "⏰ <b>Очередь отложенной публикации</b>\n",
+            f"📅 <b>Слоты:</b> каждые <b>{interval_h} ч</b> с {start_h:02d}:00 до {end_h:02d}:00 МСК\n",
+        ]
+        rows: list[list[InlineKeyboardButton]] = []
+        if not sched:
+            lines.append("<i>Очередь сейчас пуста. Нажмите «⏰ В очередь» под любым постом в предложке!</i>")
+        else:
+            for p in sched[:12]:
+                raw_dt = p.get("scheduled_at")
+                if isinstance(raw_dt, str):
+                    try:
+                        dt = datetime.fromisoformat(raw_dt)
+                    except Exception:
+                        dt = datetime.now(timezone.utc)
+                elif isinstance(raw_dt, datetime):
+                    dt = raw_dt
+                else:
+                    dt = datetime.now(timezone.utc)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                t_str = dt.astimezone(msk_tz).strftime("%d.%m %H:%M")
+                snippet = (p.get("topic_summary") or AIService.strip_html_tags(p.get("rewritten_text") or ""))[:48]
+                lines.append(f"• <b>{t_str}</b> — #{p['id']} {html.escape(snippet)}")
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f"🚀 #{p['id']} сейчас ({t_str})",
+                            callback_data=f"queue:pub:{p['id']}",
+                        ),
+                        InlineKeyboardButton(
+                            text="🗑 Убрать",
+                            callback_data=f"queue:del:{p['id']}",
+                        ),
+                    ]
+                )
+
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"⏱ Интервал: каждые {interval_h} ч",
+                    callback_data="menu:cycle_interval",
+                ),
+                InlineKeyboardButton(text="🔙 В меню", callback_data="menu:home"),
+            ]
+        )
+        return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+    @router.callback_query(F.data == "menu:queue")
+    async def cb_queue_menu(call: CallbackQuery) -> None:
+        text, kb = await _render_queue_screen()
+        try:
+            await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+        except Exception:
+            await call.message.answer(text, parse_mode="HTML", reply_markup=kb)
+        await call.answer()
+
+    @router.callback_query(F.data == "menu:cycle_interval")
+    async def cb_cycle_interval(call: CallbackQuery) -> None:
+        curr = int(await db.get_setting("schedule_interval_hours", "2") or "2")
+        nxt = {1: 2, 2: 3, 3: 4, 4: 1}.get(curr, 2)
+        await db.set_setting("schedule_interval_hours", str(nxt))
+        text, kb = await _render_queue_screen()
+        await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+        await call.answer(f"Интервал слотов: каждые {nxt} ч")
+
+    @router.callback_query(F.data.startswith("queue:pub:"))
+    async def cb_queue_pub_now(call: CallbackQuery) -> None:
+        post_id = int(call.data.split(":")[2])
+        await call.answer("🚀 Публикую пост сейчас...")
+        ok = await publisher.publish_to_channel(post_id)
+        if not ok:
+            await call.message.answer(f"❌ Не удалось опубликовать пост #{post_id}.")
+        text, kb = await _render_queue_screen()
+        try:
+            await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+        except Exception:
+            pass
+
+    @router.callback_query(F.data.startswith("queue:del:"))
+    async def cb_queue_del(call: CallbackQuery) -> None:
+        post_id = int(call.data.split(":")[2])
+        post = await db.get_post(post_id)
+        if post:
+            await db.update_post_status(post_id, "rejected")
+            publisher.cleanup_post_media(post)
+        await call.answer("Пост убран из очереди")
+        text, kb = await _render_queue_screen()
+        await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+
+    # --- Дайджест дня в 1 клик ---
+
+    @router.callback_query(F.data == "menu:digest")
+    async def cb_generate_digest(call: CallbackQuery) -> None:
+        await call.answer("📰 Собираю главные новости за 24 часа...")
+        posts = await db.get_posts_for_digest(hours=24, limit=12)
+        if len(posts) < 2:
+            await call.message.answer(
+                "📰 За последние 24 часа пока меньше 2 постов в базе — дайджест собирать рано."
+            )
+            return
+        wait = await call.message.answer(
+            f"⏳ Анализирую <b>{len(posts)}</b> лучших новостей за сутки и верстаю Дайджест дня...",
+            parse_mode="HTML",
+        )
+        try:
+            digest_html = await ai.generate_daily_digest(posts)
+            if not digest_html:
+                await wait.edit_text("⚠️ ИИ вернул пустой дайджест. Попробуйте ещё раз.")
+                return
+            ts_id = stable_int64_hash(f"digest:{datetime.now(timezone.utc).isoformat()}")
+            post_id = await db.create_post(
+                source_chat_id=-999999,
+                source_msg_id=ts_id,
+                source_title="📰 Дайджест дня",
+                original_text="\n".join(p.get("topic_summary") or "" for p in posts),
+                rewritten_text=digest_html,
+                media_items=[],
+                status="pending",
+                topic_summary="Дайджест главных новостей ИИ за день",
+                source_type="digest",
+                ai_score=9,
+                ai_category="ai_news",
+            )
+            await wait.delete()
+            await publisher.send_to_moderation(post_id, target_admin_id=call.from_user.id)
+        except Exception as exc:
+            logger.exception("Ошибка генерации дайджеста: %s", exc)
+            await wait.edit_text(
+                f"❌ Ошибка при сборке дайджеста: <code>{html.escape(str(exc)[:350])}</code>",
+                parse_mode="HTML",
+            )
+
+    # --- Управление внешними веб-источниками (RSS, X/Twitter, Reddit, HN, GitHub, HF, Bluesky) ---
+
+    async def _render_web_sources_screen() -> tuple[str, InlineKeyboardMarkup]:
+        web_sources = await db.get_web_sources()
+        web_global = (await db.get_setting("web_collectors_enabled", "1")) == "1"
+        active_cnt = sum(1 for w in web_sources if w["enabled"])
+
+        rows: list[list[InlineKeyboardButton]] = []
+        for ws in web_sources:
+            st_icon = "🟢" if ws["enabled"] else "⏸"
+            type_icon = SOURCE_TYPE_ICONS.get(ws["source_type"], "🌐")
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"{st_icon} {type_icon} {ws['title']}",
+                        callback_data=f"wsrc:view:{ws['id']}",
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(text="➕ Добавить веб-источник", callback_data="menu:add_web_src"),
+                InlineKeyboardButton(
+                    text="⏸ Пауза всех" if web_global else "▶️ Включить всех",
+                    callback_data="menu:toggle_web_all",
+                ),
+            ]
+        )
+        rows.append([InlineKeyboardButton(text="🔙 В меню", callback_data="menu:home")])
+
+        text = (
+            "🌐 <b>Внешние веб-источники (RSS, X/Twitter, Reddit, HN, GitHub, HF, Bluesky)</b>\n\n"
+            f"Статус сборщика: <b>{'🟢 Работает' if web_global else '⏸ На паузе'}</b> "
+            f"(активно {active_cnt} из {len(web_sources)})\n"
+            "Нажмите на источник, чтобы спарсить свежий пост прямо сейчас, включить/выключить или удалить."
+        )
+        return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+    @router.callback_query(F.data == "menu:web_src")
+    async def cb_web_sources(call: CallbackQuery) -> None:
+        text, kb = await _render_web_sources_screen()
+        await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+        await call.answer()
+
+    @router.callback_query(F.data == "menu:toggle_web_all")
+    async def cb_toggle_web_all(call: CallbackQuery) -> None:
+        curr = await db.get_setting("web_collectors_enabled", "1")
+        new_val = "0" if curr == "1" else "1"
+        await db.set_setting("web_collectors_enabled", new_val)
+        text, kb = await _render_web_sources_screen()
+        await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+        await call.answer("Веб-сборщик включен!" if new_val == "1" else "Веб-сборщик поставлен на паузу")
+
+    @router.callback_query(F.data == "menu:add_web_src")
+    async def cb_add_web_source(call: CallbackQuery, state: FSMContext) -> None:
+        await state.set_state(AdminStates.waiting_for_web_source)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data="menu:web_src")]]
+        )
+        await call.message.edit_text(
+            "➕ <b>Добавление внешнего источника</b>\n\n"
+            "Отправьте ссылку или идентификатор (можно несколько с новой строки):\n"
+            "• <b>RSS / Atom / RSS-мост для X (RSS.app / RSSHub):</b> <code>https://rss.app/feeds/xxx.xml</code>\n"
+            "• <b>Reddit сабреддит:</b> <code>r/OpenAI</code> или <code>https://reddit.com/r/MachineLearning</code>\n"
+            "• <b>X (Twitter) аккаунт:</b> <code>@sama</code> или <code>https://x.com/karpathy</code>\n"
+            "• <b>Bluesky аккаунт:</b> <code>karpathy.bsky.social</code>\n"
+            "• <b>Свой формат:</b> <code>rss | Название | https://site.com/feed.xml</code>",
+            parse_mode="HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+        await call.answer()
+
+    @router.message(AdminStates.waiting_for_web_source)
+    async def msg_save_web_source(message: Message, state: FSMContext) -> None:
+        if not message.text:
+            return
+        lines = [ln.strip() for ln in message.text.splitlines() if ln.strip()]
+        added: list[str] = []
+
+        for line in lines:
+            stype = "rss"
+            title = ""
+            ref = line
+            min_score = 0
+
+            if "|" in line:
+                parts = [p.strip() for p in line.split("|")]
+                if len(parts) >= 3:
+                    stype, title, ref = parts[0].lower(), parts[1], parts[2]
+                elif len(parts) == 2:
+                    title, ref = parts[0], parts[1]
+
+            low = ref.lower()
+            if stype == "rss":
+                if low.startswith("r/") or "reddit.com/r/" in low:
+                    m = re.search(r"(?:reddit\.com/)?r/([a-zA-Z0-9_]+)", ref, flags=re.IGNORECASE)
+                    if m:
+                        stype = "reddit"
+                        ref = m.group(1)
+                        title = title or f"Reddit r/{ref}"
+                        min_score = 120
+                elif low.startswith("@") or "x.com/" in low or "twitter.com/" in low:
+                    m = re.search(r"(?:(?:x|twitter)\.com/|@)([a-zA-Z0-9_]{1,25})", ref, flags=re.IGNORECASE)
+                    if m:
+                        stype = "twitter"
+                        ref = f"@{m.group(1)}"
+                        title = title or f"X {ref}"
+                        min_score = 30
+                elif "bsky.app/profile/" in low or ".bsky.social" in low:
+                    m = re.search(r"bsky\.app/profile/([^\s/?]+)", ref, flags=re.IGNORECASE)
+                    stype = "bluesky"
+                    ref = m.group(1) if m else ref.lstrip("@")
+                    title = title or f"Bluesky {ref}"
+                    min_score = 20
+                elif "rsshub" in low and "twitter" in low:
+                    stype = "twitter"
+                    title = title or "X (RSSHub)"
+                else:
+                    from urllib.parse import urlparse
+
+                    host = urlparse(ref).netloc.removeprefix("www.") or ref[:30]
+                    title = title or f"RSS · {host}"
+
+            await db.add_web_source(
+                source_type=stype,
+                title=title or ref[:40],
+                url_or_handle=ref,
+                min_score=min_score,
+                poll_interval_min=30,
+                enabled=True,
+            )
+            icon = SOURCE_TYPE_ICONS.get(stype, "🌐")
+            added.append(f"{icon} <b>{html.escape(title or ref)}</b> (<code>{html.escape(ref)}</code>)")
+
+        await state.clear()
+        text, kb = await _render_web_sources_screen()
+        await message.answer(
+            "✅ <b>Добавлены веб-источники:</b>\n" + "\n".join(added) + "\n\n" + text,
+            parse_mode="HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+
+    @router.callback_query(F.data.startswith("wsrc:view:"))
+    async def cb_view_web_source(call: CallbackQuery) -> None:
+        ws_id = int(call.data.split(":")[2])
+        ws = await db.get_web_source(ws_id)
+        if not ws:
+            await call.answer("Источник не найден", show_alert=True)
+            return
+        icon = SOURCE_TYPE_ICONS.get(ws["source_type"], "🌐")
+        status_str = "🟢 Активен" if ws["enabled"] else "⏸ На паузе"
+        toggle_btn = "⏸ Поставить на паузу" if ws["enabled"] else "▶️ Включить"
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="📥 Спарсить сейчас (тест)",
+                        callback_data=f"wsrc:pull:{ws_id}",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(text=toggle_btn, callback_data=f"wsrc:toggle:{ws_id}"),
+                    InlineKeyboardButton(text="🗑 Удалить", callback_data=f"wsrc:del:{ws_id}"),
+                ],
+                [InlineKeyboardButton(text="🔙 К веб-источникам", callback_data="menu:web_src")],
+            ]
+        )
+        await call.message.edit_text(
+            f"{icon} <b>{html.escape(ws['title'])}</b>\n\n"
+            f"• <b>Тип:</b> <code>{ws['source_type']}</code>\n"
+            f"• <b>Адрес/хэндл:</b> <code>{html.escape(ws['url_or_handle'])}</code>\n"
+            f"• <b>Мин. рейтинг:</b> {ws['min_score']}\n"
+            f"• <b>Интервал опроса:</b> каждые {ws['poll_interval_min']} мин\n"
+            f"• <b>Статус:</b> {status_str}",
+            parse_mode="HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+        await call.answer()
+
+    @router.callback_query(F.data.startswith("wsrc:toggle:"))
+    async def cb_toggle_web_source(call: CallbackQuery) -> None:
+        ws_id = int(call.data.split(":")[2])
+        await db.toggle_web_source(ws_id)
+        await cb_view_web_source(call)
+
+    @router.callback_query(F.data.startswith("wsrc:del:"))
+    async def cb_del_web_source(call: CallbackQuery) -> None:
+        ws_id = int(call.data.split(":")[2])
+        await db.delete_web_source(ws_id)
+        await call.answer("Веб-источник удален")
+        text, kb = await _render_web_sources_screen()
+        await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+
+    @router.callback_query(F.data.startswith("wsrc:pull:"))
+    async def cb_pull_web_source(call: CallbackQuery) -> None:
+        ws_id = int(call.data.split(":")[2])
+        if collectors is None:
+            await call.answer("Сборщик не инициализирован", show_alert=True)
+            return
+        await call.answer("⏳ Парсю свежий материал и отправляю в ИИ...")
+        ok, info = await collectors.poll_single_source(
+            web_source_id=ws_id, target_admin_id=call.from_user.id
+        )
+        if not ok:
+            await call.message.answer(f"⚠️ {html.escape(info)}", parse_mode="HTML")
+
     @router.callback_query(F.data == "noop")
     async def cb_noop(call: CallbackQuery) -> None:
         await call.answer()
+
+    # --- Ручной режим «Кинь любую ссылку → получи готовую суммаризацию с обложкой» ---
+    @router.message(StateFilter(None), F.text.regexp(r"https?://\S+"))
+    async def msg_manual_url_summarizer(message: Message) -> None:
+        if collectors is None or not message.text:
+            return
+        m = re.search(r"(https?://[^\s<>\"']+)", message.text)
+        if not m:
+            return
+        url = m.group(1).rstrip(".,;:!?)")
+        # Ссылки на Telegram-каналы не перехватываем как веб-статьи
+        if re.match(r"^https?://(?:t\.me|telegram\.me)/", url, flags=re.IGNORECASE):
+            return
+
+        wait = await message.answer(
+            "⏳ <b>Скачиваю материал по ссылке, подбираю обложку и делаю суммаризацию...</b>",
+            parse_mode="HTML",
+        )
+        try:
+            ok, info = await collectors.process_manual_url(url=url, admin_id=message.from_user.id)
+            if ok:
+                await wait.delete()
+            else:
+                await wait.edit_text(f"⚠️ {html.escape(info)}", parse_mode="HTML")
+        except Exception as exc:
+            logger.exception("Ошибка ручной суммаризации %s: %s", url, exc)
+            await wait.edit_text(
+                f"❌ Не удалось обработать ссылку: <code>{html.escape(str(exc)[:350])}</code>",
+                parse_mode="HTML",
+            )
 
     return router

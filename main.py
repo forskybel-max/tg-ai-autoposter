@@ -1,4 +1,5 @@
 import asyncio
+import html as _html
 import logging
 import os
 import sys
@@ -9,6 +10,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 from app.ai_service import AIService
 from app.bot_handlers import setup_router
+from app.collectors.manager import CollectorManager
 from app.config import MEDIA_DIR, load_config
 from app.database import Database
 from app.publisher import Publisher
@@ -25,15 +27,16 @@ def setup_logging() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("telethon").setLevel(logging.WARNING)
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+    logging.getLogger("trafilatura").setLevel(logging.WARNING)
 
 
 async def start_healthcheck_server(port: int) -> web.AppRunner:
     """
-    Легковесный HTTP-сервер для облачных платформ (Render, Koyeb, HuggingFace Spaces, Railway),
+    Легковесный HTTP-сервер для облачных платформ (Render, Koyeb, Railway),
     которые требуют открытый веб-порт для проверки работоспособности (Healthcheck).
     """
     async def handle_health(_request: web.Request) -> web.Response:
-        return web.json_response({"status": "ok", "service": "tg_ai_autoposter"})
+        return web.json_response({"status": "ok", "service": "tg_ai_autoposter_v2"})
 
     app = web.Application()
     app.router.add_get("/", handle_health)
@@ -74,6 +77,46 @@ async def periodic_media_cleanup() -> None:
         await asyncio.sleep(600)  # каждые 10 минут
 
 
+async def publish_scheduler_loop(
+    db: Database,
+    publisher: Publisher,
+    bot: Bot,
+    admin_ids: list[int],
+) -> None:
+    """Фоновый планировщик отложенной публикации постов из очереди (проверка каждые 30 сек)."""
+    logger = logging.getLogger("scheduler")
+    await asyncio.sleep(15)
+    while True:
+        try:
+            due_posts = await db.get_due_scheduled_posts()
+            for post in due_posts:
+                post_id = int(post["id"])
+                logger.info("Публикую запланированный пост #%d по расписанию...", post_id)
+                ok = await publisher.publish_to_channel(post_id)
+                if ok:
+                    snippet = (post.get("topic_summary") or post.get("source_title") or "")[:90]
+                    for adm_id in admin_ids:
+                        try:
+                            await bot.send_message(
+                                chat_id=adm_id,
+                                text=f"⏰✅ Пост <b>#{post_id}</b> вышел в канал по расписанию!\n<i>{_html.escape(snippet)}</i>",
+                                parse_mode="HTML",
+                            )
+                        except Exception:
+                            pass
+                else:
+                    # Чтобы не зацикливаться на битом посте — возвращаем в pending и уведомляем
+                    await db.update_post_status(post_id, "pending")
+                    logger.warning("Не удалось опубликовать запланированный пост #%d", post_id)
+                await asyncio.sleep(2.0)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.exception("Ошибка планировщика очереди: %s", exc)
+
+        await asyncio.sleep(30)
+
+
 async def main() -> None:
     setup_logging()
     logger = logging.getLogger("main")
@@ -84,7 +127,7 @@ async def main() -> None:
         logger.error("\n%s", err)
         return
 
-    db = Database(config.db_path)
+    db = Database(config.db_path, database_url=config.database_url)
     await db.init()
 
     bot = Bot(token=config.bot_token)
@@ -104,6 +147,12 @@ async def main() -> None:
         ai_service=ai_service,
         publisher=publisher,
     )
+    collectors = CollectorManager(
+        config=config,
+        db=db,
+        ai=ai_service,
+        publisher=publisher,
+    )
 
     router = setup_router(
         config=config,
@@ -112,6 +161,7 @@ async def main() -> None:
         publisher=publisher,
         userbot=userbot,
         premium_publisher=premium_publisher,
+        collectors=collectors,
     )
     dp.include_router(router)
 
@@ -122,26 +172,31 @@ async def main() -> None:
         health_runner = await start_healthcheck_server(int(port_env))
 
     cleanup_task = asyncio.create_task(periodic_media_cleanup())
+    scheduler_task = asyncio.create_task(
+        publish_scheduler_loop(db=db, publisher=publisher, bot=bot, admin_ids=config.admin_ids)
+    )
 
     logger.info("Подключение к Telegram...")
     ub_ready = await userbot.start()
     pub_ready = await premium_publisher.start()
+    await collectors.start()
 
     bot_info = await bot.get_me()
     logger.info("=========================================================")
-    logger.info("БОТ ЗАПУЩЕН: @%s", bot_info.username)
+    logger.info("AI MEDIA ENGINE 2.0 ЗАПУЩЕН: @%s", bot_info.username)
+    logger.info("База данных: %s", db.backend_name)
     if not ub_ready:
         logger.info("Откройте @%s в Telegram, нажмите /start и кнопку 'Войти в Userbot'!", bot_info.username)
     else:
         logger.info("Userbot авторизован и слушает каналы-доноры!")
     if pub_ready:
         logger.info("Premium-публикатор авторизован и готов публиковать посты с <tg-emoji>!")
-    logger.info("Не закрывайте это окно, пока бот должен работать.")
+    logger.info("Мульти-источниковый веб-сборщик и планировщик очереди активны!")
     logger.info("=========================================================")
 
     active_sources = await db.get_sources(only_enabled=True)
+    active_web = await db.get_web_sources(only_enabled=True)
     source_titles = ", ".join(s["title"] for s in active_sources) if active_sources else "нет"
-    import html as _html
 
     pub_status_line = (
         "💎 <b>Premium-публикатор:</b> подключен (анимации активны)\n"
@@ -154,15 +209,16 @@ async def main() -> None:
                 "Нажмите /start и кнопку <b>«🔑 Войти в Userbot»</b>, чтобы подключить чтение каналов."
                 if not ub_ready
                 else (
-                    f"🕵️ Userbot мониторит <b>{len(active_sources)}</b> каналов:\n"
-                    f"<i>{_html.escape(source_titles)}</i>\n"
+                    f"🗄 <b>БД:</b> <code>{db.backend_name}</code>\n"
+                    f"📢 <b>ТГ-доноры ({len(active_sources)}):</b> <i>{_html.escape(source_titles)}</i>\n"
+                    f"🌐 <b>Веб-источники:</b> {len(active_web)} активных (RSS, Reddit, HN, GitHub, HF, Bluesky/X)\n"
                     f"{pub_status_line}\n"
-                    "Нажмите /start для управления."
+                    "💡 Просто отправьте боту любую ссылку (статья, GitHub, X, YouTube) для мгновенной суммаризации, или нажмите /start."
                 )
             )
             await bot.send_message(
                 chat_id=admin_id,
-                text=f"🟢 <b>AI-Автопостер запущен!</b>\n{hint}",
+                text=f"🟢 <b>AI Media Engine 2.0 запущен!</b>\n{hint}",
                 parse_mode="HTML",
             )
         except Exception:
@@ -170,8 +226,14 @@ async def main() -> None:
 
     async def _startup_ai_probe() -> None:
         try:
-            res = await ai_service.process_post("Сегодня вышла важная новость в мире технологий.")
-            logger.info("STARTUP_AI_OK (model=%s): %s", config.ai_model, res.rewritten_text[:120])
+            res = await ai_service.process_post("Вышла новая open-source LLM модель для вайбкодинга.")
+            logger.info(
+                "STARTUP_AI_OK (model=%s, score=%s, emb_dim=%s): %s",
+                config.ai_model,
+                res.ai_score,
+                len(res.embedding) if res.embedding else 0,
+                res.rewritten_text[:120],
+            )
         except Exception as exc:
             logger.error("STARTUP_AI_FAIL: %s", exc)
 
@@ -182,10 +244,13 @@ async def main() -> None:
     finally:
         logger.info("Остановка сервисов...")
         cleanup_task.cancel()
+        scheduler_task.cancel()
+        await collectors.stop()
         if health_runner:
             await health_runner.cleanup()
         await premium_publisher.stop()
         await userbot.stop()
+        await db.close()
         await bot.session.close()
 
 
