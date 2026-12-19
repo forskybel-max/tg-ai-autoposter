@@ -1023,25 +1023,45 @@ def setup_router(
 
         try:
             if call.message.caption is not None:
-                if len(preview_text) <= 1024:
+                if AIService.visible_length(preview_text) <= 1024:
                     await call.message.edit_caption(
                         caption=preview_text,
                         parse_mode="HTML",
                         reply_markup=new_kb,
                     )
                 else:
-                    # Подпись с добавленным тегом превысила лимит 1024 симв. — обновляем отдельным превью
-                    await call.message.edit_reply_markup(reply_markup=new_kb)
-                    await publisher.send_to_moderation(
-                        post_id, target_admin_id=call.from_user.id
+                    clean_post_only = AIService.balance_telegram_html(
+                        AIService.strip_custom_emoji_tags(post["rewritten_text"])
                     )
+                    if AIService.visible_length(clean_post_only) <= 1024:
+                        await call.message.edit_caption(
+                            caption=clean_post_only,
+                            parse_mode="HTML",
+                            reply_markup=new_kb,
+                        )
+                    else:
+                        await call.message.edit_reply_markup(reply_markup=new_kb)
+                        await publisher.send_to_moderation(
+                            post_id, target_admin_id=call.from_user.id
+                        )
             elif call.message.text is not None:
-                await call.message.edit_text(
-                    text=AIService.truncate_telegram_html(preview_text, 4090),
-                    parse_mode="HTML",
-                    reply_markup=new_kb,
-                    disable_web_page_preview=True,
-                )
+                if call.message.text.startswith("🎛"):
+                    controls = publisher.build_controls_header(
+                        post, len(media_items), has_media, use_media
+                    )
+                    badge = " · #халява" if new_freebie else ""
+                    await call.message.edit_text(
+                        text=f"🎛 {controls}{badge}",
+                        parse_mode="HTML",
+                        reply_markup=new_kb,
+                    )
+                else:
+                    await call.message.edit_text(
+                        text=AIService.truncate_telegram_html(preview_text, 4090),
+                        parse_mode="HTML",
+                        reply_markup=new_kb,
+                        disable_web_page_preview=True,
+                    )
             else:
                 await call.message.edit_reply_markup(reply_markup=new_kb)
         except Exception as exc:
@@ -1120,7 +1140,8 @@ def setup_router(
             ai_res = await ai.process_post(
                 original_text=post["original_text"],
                 has_media=bool(post["use_media"] and post["media_items"]),
-                extra_instruction="Сформулируй другими словами без лишней воды, сохранив оригинальное оформление, цитаты и ссылки.",
+                extra_instruction="Сформулируй другими словами без лишней воды, сохранив оригинальное оформление, цитаты, абзацы и ссылки.",
+                source_title=post["source_title"],
             )
             if ai_res.rewritten_text:
                 await db.update_post_text(post_id, ai_res.rewritten_text)
@@ -1150,6 +1171,7 @@ def setup_router(
                 original_text=post["original_text"],
                 has_media=bool(post["use_media"] and post["media_items"]),
                 extra_instruction=message.text.strip(),
+                source_title=post["source_title"],
             )
             if ai_res.rewritten_text:
                 await db.update_post_text(int(post_id), ai_res.rewritten_text)

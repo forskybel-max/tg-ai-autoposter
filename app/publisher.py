@@ -101,30 +101,32 @@ class Publisher:
         return kwargs
 
     @staticmethod
-    def build_preview_text(
+    def build_controls_header(
         post: dict[str, Any],
         media_count: int,
         has_media: bool,
         use_media: bool,
     ) -> str:
-        """Формирует текст превью поста в предложке вместе со служебной шапкой."""
-        media_badge = (
-            f"📎 Медиа: {media_count} шт. ({'вкл' if use_media else 'выкл — только текст'})"
-            if has_media
-            else "📎 Без медиа"
-        )
+        """Компактная 1-строчная шапка предложки (~35–55 символов вместо 165)."""
+        parts = [f"📥 <b>#{post['id']}</b>", f"<b>{html.escape(post['source_title'])}</b>"]
+        if has_media:
+            parts.append(f"📎{media_count}" + ("" if use_media else " (выкл)"))
         custom_emoji_cnt = AIService.count_custom_emojis(post.get("rewritten_text", ""))
-        emoji_line = (
-            f"\n💎 <i>Анимированных эмодзи в посте: {custom_emoji_cnt} шт. (оживут в канале)</i>"
-            if custom_emoji_cnt > 0
-            else ""
-        )
-        header = (
-            f"📥 <b>Предложка #{post['id']}</b> | Источник: <b>{html.escape(post['source_title'])}</b>\n"
-            f"<i>{media_badge}</i>{emoji_line}\n"
-            f"{'─' * 22}\n\n"
-        )
-        return f"{header}{post['rewritten_text']}"
+        if custom_emoji_cnt > 0:
+            parts.append(f"💎{custom_emoji_cnt}")
+        return " · ".join(parts)
+
+    @classmethod
+    def build_preview_text(
+        cls,
+        post: dict[str, Any],
+        media_count: int,
+        has_media: bool,
+        use_media: bool,
+    ) -> str:
+        """Формирует текст превью поста в предложке вместе с компактной служебной шапкой."""
+        header = cls.build_controls_header(post, media_count, has_media, use_media)
+        return f"{header}\n\n{post['rewritten_text']}"
 
     async def _send_text_safe(
         self,
@@ -229,6 +231,12 @@ class Publisher:
         full_preview_text = AIService.balance_telegram_html(
             self.build_preview_text(post, len(media_items), has_media, use_media)
         )
+        clean_post_text = AIService.balance_telegram_html(
+            AIService.strip_custom_emoji_tags(post["rewritten_text"].strip())
+        )
+        controls_header = self.build_controls_header(
+            post, len(media_items), has_media, use_media
+        )
 
         recipients = (
             [target_admin_id] if target_admin_id else self.config.admin_ids
@@ -243,18 +251,36 @@ class Publisher:
                         caption=full_preview_text,
                         reply_markup=keyboard,
                     )
-                elif use_media and len(media_items) >= 1:
-                    # Для альбомов (2+ файла) или длинного превью в предложке (>1024 видимых симв.)
-                    # сначала отправляем медиа, а следом текст с инлайн-кнопками управления
-                    if len(media_items) == 1:
-                        await self._send_single_media_safe(
-                            chat_id=admin_id,
-                            item=media_items[0],
-                            caption=None,
-                        )
+                elif use_media and len(media_items) == 1 and AIService.visible_length(clean_post_text) <= 1024:
+                    # Сам пост помещается в 1024 симв. — отправляем фото + пост ОДНИМ сообщением,
+                    # а компактную панель с кнопками сразу под ним (ответным сообщением)
+                    await self._send_single_media_safe(
+                        chat_id=admin_id,
+                        item=media_items[0],
+                        caption=clean_post_text,
+                        reply_markup=keyboard,
+                    )
+                elif use_media and len(media_items) >= 2:
+                    # Для альбомов (2–10 файлов): если пост <= 1024 видимых симв., крепим сам текст
+                    # прямо в подпись альбома (как он выйдет в канале!), а снизу — компактную панель кнопок!
+                    if clean_post_text and AIService.visible_length(clean_post_text) <= 1024:
+                        media_group = self._build_media_group(media_items, caption=clean_post_text)
+                        try:
+                            sent_msgs = await self.bot.send_media_group(
+                                chat_id=admin_id, media=media_group
+                            )
+                        except TelegramBadRequest:
+                            plain_cap = AIService.strip_html_tags(clean_post_text)[:1024]
+                            media_group_plain = self._build_media_group(
+                                media_items, caption=plain_cap, use_html=False
+                            )
+                            sent_msgs = await self.bot.send_media_group(
+                                chat_id=admin_id, media=media_group_plain
+                            )
                         await self._send_text_safe(
                             chat_id=admin_id,
-                            text=full_preview_text,
+                            text=f"🎛 {controls_header}",
+                            reply_to_message_id=sent_msgs[0].message_id,
                             reply_markup=keyboard,
                         )
                     else:
@@ -268,6 +294,18 @@ class Publisher:
                             reply_to_message_id=sent_msgs[0].message_id,
                             reply_markup=keyboard,
                         )
+                elif use_media and len(media_items) == 1:
+                    # Очень длинный пост (>1024 видимых симв.) с 1 фото: в предложке медиа + полный текст с кнопками
+                    await self._send_single_media_safe(
+                        chat_id=admin_id,
+                        item=media_items[0],
+                        caption=None,
+                    )
+                    await self._send_text_safe(
+                        chat_id=admin_id,
+                        text=full_preview_text,
+                        reply_markup=keyboard,
+                    )
                 else:
                     await self._send_text_safe(
                         chat_id=admin_id,

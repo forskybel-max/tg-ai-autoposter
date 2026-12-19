@@ -37,11 +37,25 @@ class Database:
                     media_json TEXT NOT NULL DEFAULT '[]',
                     use_media INTEGER NOT NULL DEFAULT 1,
                     status TEXT NOT NULL DEFAULT 'pending',
+                    topic_summary TEXT NOT NULL DEFAULT '',
+                    media_hashes TEXT NOT NULL DEFAULT '[]',
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     UNIQUE(source_chat_id, source_msg_id)
                 )
                 """
             )
+            # Безопасная миграция для существующей БД
+            async with db.execute("PRAGMA table_info(posts)") as cur:
+                existing_cols = {row[1] for row in await cur.fetchall()}
+            if "topic_summary" not in existing_cols:
+                await db.execute(
+                    "ALTER TABLE posts ADD COLUMN topic_summary TEXT NOT NULL DEFAULT ''"
+                )
+            if "media_hashes" not in existing_cols:
+                await db.execute(
+                    "ALTER TABLE posts ADD COLUMN media_hashes TEXT NOT NULL DEFAULT '[]'"
+                )
+
             await db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS settings (
@@ -51,9 +65,10 @@ class Database:
                 """
             )
             # Установка дефолтных настроек при первом запуске
+            default_sig = os.getenv("DEFAULT_CHANNEL_SIGNATURE", "").strip()
             defaults = {
                 "style_prompt": DEFAULT_STYLE_PROMPT,
-                "channel_signature": "",
+                "channel_signature": default_sig,
                 "filter_ads": "1",
                 "auto_publish": "0",
                 "custom_emoji_palette": "",
@@ -220,16 +235,20 @@ class Database:
             async with db.execute(query, (source_chat_id, *msg_ids)) as cursor:
                 return await cursor.fetchone() is not None
 
-    async def get_recent_post_snippets(self, limit: int = 35) -> list[str]:
-        """Возвращает чистые текстовые сниппеты последних постов (включая отклонённые) для проверки смысловых дублей."""
+    async def get_recent_post_snippets(self, limit: int = 60) -> list[str]:
+        """
+        Возвращает компактный 1-строчный реестр тем последних постов (включая отклонённые)
+        для точной смысловой проверки кросс-канальных дублей через ИИ.
+        """
         import re as _re
 
         async with aiosqlite.connect(self.db_path) as db:
             async with db.execute(
                 """
-                SELECT COALESCE(NULLIF(rewritten_text, ''), original_text) FROM posts
+                SELECT topic_summary, COALESCE(NULLIF(rewritten_text, ''), original_text)
+                FROM posts
                 WHERE status IN ('pending', 'published', 'rejected')
-                  AND (rewritten_text != '' OR original_text != '')
+                  AND (topic_summary != '' OR rewritten_text != '' OR original_text != '')
                 ORDER BY id DESC LIMIT ?
                 """,
                 (limit,),
@@ -237,27 +256,54 @@ class Database:
                 rows = await cursor.fetchall()
                 snippets: list[str] = []
                 for r in rows:
-                    if not r or not r[0]:
+                    if not r:
                         continue
-                    plain = _re.sub(r"</?[a-zA-Z0-9_-]+(?:\s+[^>]*)?>", "", str(r[0]))
+                    topic = str(r[0] or "").strip()
+                    body = str(r[1] or "")
+                    if topic:
+                        snippets.append(topic[:180])
+                        continue
+                    plain = _re.sub(r"</?[a-zA-Z0-9_-]+(?:\s+[^>]*)?>", "", body)
                     plain = _re.sub(r"\s+", " ", plain).strip()
                     if plain:
-                        snippets.append(plain[:220])
+                        snippets.append(plain[:170])
                 return snippets
 
-    async def get_recent_posts_for_dedup(self, limit: int = 80) -> list[tuple[str, str]]:
-        """Возвращает (original_text, rewritten_text) последних постов для быстрой программной дедупликации."""
+    async def get_recent_posts_for_dedup(
+        self, limit: int = 150
+    ) -> list[tuple[str, str, str, list[str]]]:
+        """
+        Возвращает (original_text, rewritten_text, topic_summary, media_hashes) последних постов
+        для быстрой программной дедупликации (текст + URL + dHash изображений).
+        """
         async with aiosqlite.connect(self.db_path) as db:
             async with db.execute(
                 """
-                SELECT original_text, rewritten_text FROM posts
-                WHERE (original_text != '' OR rewritten_text != '')
+                SELECT original_text, rewritten_text, topic_summary, media_hashes
+                FROM posts
+                WHERE (original_text != '' OR rewritten_text != '' OR media_hashes != '[]')
                 ORDER BY id DESC LIMIT ?
                 """,
                 (limit,),
             ) as cursor:
                 rows = await cursor.fetchall()
-                return [(str(r[0] or ""), str(r[1] or "")) for r in rows]
+                result: list[tuple[str, str, str, list[str]]] = []
+                for r in rows:
+                    try:
+                        hashes = json.loads(r[3] or "[]")
+                        if not isinstance(hashes, list):
+                            hashes = []
+                    except Exception:
+                        hashes = []
+                    result.append(
+                        (
+                            str(r[0] or ""),
+                            str(r[1] or ""),
+                            str(r[2] or ""),
+                            [str(h) for h in hashes if h],
+                        )
+                    )
+                return result
 
     async def create_post(
         self,
@@ -268,21 +314,33 @@ class Database:
         rewritten_text: str,
         media_items: list[dict[str, str]],
         status: str = "pending",
+        topic_summary: str = "",
+        media_hashes: list[str] | None = None,
     ) -> int:
         media_json = json.dumps(media_items, ensure_ascii=False)
+        hashes_json = json.dumps(media_hashes or [], ensure_ascii=False)
         use_media = 1 if media_items else 0
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
                 """
                 INSERT INTO posts (
                     source_chat_id, source_msg_id, source_title,
-                    original_text, rewritten_text, media_json, use_media, status
+                    original_text, rewritten_text, media_json, use_media, status,
+                    topic_summary, media_hashes
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(source_chat_id, source_msg_id) DO UPDATE SET
                     rewritten_text = excluded.rewritten_text,
                     media_json = excluded.media_json,
-                    status = excluded.status
+                    status = excluded.status,
+                    topic_summary = CASE
+                        WHEN excluded.topic_summary != '' THEN excluded.topic_summary
+                        ELSE posts.topic_summary
+                    END,
+                    media_hashes = CASE
+                        WHEN excluded.media_hashes != '[]' THEN excluded.media_hashes
+                        ELSE posts.media_hashes
+                    END
                 RETURNING id
                 """,
                 (
@@ -294,6 +352,8 @@ class Database:
                     media_json,
                     use_media,
                     status,
+                    (topic_summary or "").strip()[:240],
+                    hashes_json,
                 ),
             )
             row = await cursor.fetchone()

@@ -19,6 +19,7 @@ class AIResult:
     reject_reason: str
     rewritten_text: str
     is_freebie: bool = False
+    topic_summary: str = ""
 
 
 class AIService:
@@ -29,15 +30,102 @@ class AIService:
         self.db = db
         self._discovered_gemini_fallbacks: list[str] | None = None
 
+    @staticmethod
+    def _tokenize_special_tags(
+        text: str,
+    ) -> tuple[str, dict[str, str], dict[str, str]]:
+        """
+        Заменяет длинные HTML-теги с кавычками (<tg-emoji emoji-id="..."> и <a href="...">)
+        на безопасные безкавычные токены [E1], [E2] и [L1]текст[/L1] ДО отправки в ИИ.
+        Это полностью исключает обрыв JSON-строки на неэкранированной кавычке внутри
+        structured outputs (баг вида '<tg-emoji emoji-id=') и сохраняет 100% точных ID и URL!
+        """
+        emoji_tokens: dict[str, str] = {}
+        emoji_rev: dict[str, str] = {}
+        link_tokens: dict[str, str] = {}
+        link_rev: dict[str, str] = {}
+
+        def _repl_emoji(m: re.Match) -> str:
+            eid = m.group(1)
+            raw_inner = re.sub(r"</?[a-zA-Z0-9_-]+[^>]*>", "", m.group(2)).strip()
+            inner = raw_inner or "✨"
+            norm_tag = f'<tg-emoji emoji-id="{eid}">{inner}</tg-emoji>'
+            if norm_tag not in emoji_rev:
+                tok = f"[E{len(emoji_tokens) + 1}]"
+                emoji_tokens[tok] = norm_tag
+                emoji_rev[norm_tag] = tok
+            return emoji_rev[norm_tag]
+
+        out = re.sub(
+            r'<tg-emoji\s+(?:emoji-id|document-id)=["\']?(\d+)["\']?[^>]*>(.*?)</tg-emoji>',
+            _repl_emoji,
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+
+        def _repl_link(m: re.Match) -> str:
+            url = m.group(1).strip()
+            inner = m.group(2)
+            # Ссылки на чужие Telegram-каналы не токенизируем — удаляем на этапе очистки
+            if re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/", url, flags=re.IGNORECASE):
+                return ""
+            if url not in link_rev:
+                tok = f"L{len(link_tokens) + 1}"
+                link_tokens[tok] = url
+                link_rev[url] = tok
+            tok = link_rev[url]
+            return f"[{tok}]{inner}[/{tok}]"
+
+        out = re.sub(
+            r'<a\s+href=["\']((?:https?://|tg://user\?id=)[^"\']+)["\'][^>]*>(.*?)</a>',
+            _repl_link,
+            out,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        return out, emoji_tokens, link_tokens
+
+    @staticmethod
+    def _detokenize_special_tags(
+        text: str,
+        emoji_tokens: dict[str, str],
+        link_tokens: dict[str, str],
+    ) -> str:
+        """Восстанавливает [E1] -> <tg-emoji ...> и [L1]текст[/L1] -> <a href="...">текст</a>."""
+        if not text:
+            return ""
+        out = text
+
+        # 1. Разворачиваем ссылки [L1]текст[/L1]
+        for tok, url in link_tokens.items():
+            safe_url = url.replace('"', "%22")
+            out = re.sub(
+                rf"\[{re.escape(tok)}\](.*?)\[/{re.escape(tok)}\]",
+                lambda m, u=safe_url: f'<a href="{u}">{m.group(1)}</a>',
+                out,
+                flags=re.DOTALL,
+            )
+            # Если ИИ случайно оставил одиночный [L1] без закрытия
+            out = out.replace(f"[{tok}]", "").replace(f"[/{tok}]", "")
+
+        # 2. Разворачиваем анимированные эмодзи [E1], [EB], [EH1], [EP1]
+        for tok, full_tag in emoji_tokens.items():
+            out = out.replace(tok, full_tag)
+
+        # Чистим любые случайные неопознанные служебные токены вида [E99] / [L99]
+        out = re.sub(r"\[/?(?:E\d+|EB|EH\d+|EP\d+|L\d+)\]", "", out)
+        return out
+
     async def process_post(
         self,
         original_text: str,
         has_media: bool = False,
         extra_instruction: str = "",
+        source_title: str = "",
+        media_hashes: list[str] | None = None,
     ) -> AIResult:
         """
-        Проверяет пост на рекламу/дубли, очищает от чужих ссылок/@юзернеймов
-        и переписывает в стиле канала.
+        Проверяет пост на рекламу/дубли, очищает от чужих ссылок/подписей/футеров
+        и бережно переписывает с полным сохранением структуры, списков и <tg-emoji>.
         """
         style_prompt = await self.db.get_setting("style_prompt")
         signature = await self.db.get_setting("channel_signature")
@@ -56,20 +144,30 @@ class AIService:
                 rewritten_text=final_caption,
             )
 
-        # 1. Предварительная очистка исходника от подписей каналов-доноров («🙂 Не баг, а фича» + их лого-<tg-emoji>)
-        #    ДО извлечения кастомных эмодзи и ДО отправки в ИИ!
-        precleaned_original = self.strip_donor_watermarks(original_text, donor_titles=donor_titles)
+        # 1. Предварительная очистка исходника от подписей, футеров («иишко | Чат | Бесплатное API»,
+        #    «🔥 Виртуальные карты для подписок», «🙂 Не баг, а фича» + их лого-<tg-emoji>)
+        #    ДО токенизации и ДО отправки в ИИ!
+        precleaned_original = self.strip_donor_watermarks(
+            original_text,
+            source_title=source_title,
+            donor_titles=donor_titles,
+        )
         if not precleaned_original.strip():
             return AIResult(
                 is_rejected=True,
-                reject_reason="Пост состоял только из ссылки/подписи чужого канала",
+                reject_reason="Пост состоял только из рекламного футера/подписи чужого канала",
                 rewritten_text="",
             )
 
-        # 2. Быстрая программная проверка на дубликаты по последним 80 постам (до вызова ИИ)
+        # 2. Быстрая программная проверка на дубликаты по последним 150 постам
+        #    (dHash картинок + совпадение внешних URL + стемминг слов + 4-граммы)
         if filter_ads and not extra_instruction:
-            recent_pairs = await self.db.get_recent_posts_for_dedup(limit=80)
-            is_dup, dup_reason = self.is_programmatic_duplicate(precleaned_original, recent_pairs)
+            recent_rows = await self.db.get_recent_posts_for_dedup(limit=150)
+            is_dup, dup_reason = self.is_programmatic_duplicate(
+                precleaned_original,
+                recent_rows,
+                candidate_hashes=media_hashes,
+            )
             if is_dup:
                 return AIResult(
                     is_rejected=True,
@@ -77,73 +175,104 @@ class AIService:
                     rewritten_text="",
                 )
 
-        recent_snippets = await self.db.get_recent_post_snippets(limit=35)
+        # 3. Компактный реестр 60 последних тем для смысловой проверки кросс-канальных дублей
+        recent_snippets = await self.db.get_recent_post_snippets(limit=60)
         recent_context = ""
         if recent_snippets:
-            formatted = "\n".join(f"- {s}" for s in recent_snippets)
+            formatted = "\n".join(f"{idx + 1}. {s}" for idx, s in enumerate(recent_snippets))
             recent_context = (
-                "\nСписок недавно обработанных постов (ЕСЛИ новый пост про то же самое событие, "
-                "ту же новость, тот же сервис или ту же раздачу — ОБЯЗАТЕЛЬНО отклони его как дубликат "
-                'с "is_rejected": true и "reject_reason": "Смысловой дубликат уже вышедшего поста"):\n'
+                "\nРеестр последних 60 тем (ЕСЛИ новый пост рассказывает о том же самом событии, "
+                "исследовании, релизе модели, сервисе или раздаче, даже на другом языке или другими словами — "
+                'ОБЯЗАТЕЛЬНО отклони его: "is_rejected": true, "reject_reason": "Дубликат темы #N"):\n'
                 f"{formatted}\n"
             )
 
-        orig_custom_emojis = self.extract_custom_emoji_tags(precleaned_original)
-        emoji_context = ""
-        if orig_custom_emojis:
-            emoji_context += (
-                "\nВ исходном посте используются платные анимированные эмодзи — "
-                "сохрани эти же точные теги на тех же местах (в начале заголовка и в качестве маркеров пунктов списка):\n"
-                + " ".join(orig_custom_emojis)
-                + "\n"
+        # 4. Безопасная токенизация <tg-emoji> и <a href> (0 кавычек внутри HTML-атрибутов в JSON!)
+        tokenized_original, emoji_tokens, link_tokens = self._tokenize_special_tags(
+            precleaned_original
+        )
+
+        # Добавляем фирменные анимированные эмодзи пользователя в таблицу токенов
+        extra_emoji_hints: list[str] = []
+        if emoji_tokens:
+            legend = ", ".join(
+                f"{tok} = {self.strip_html_tags(tag) or '✨'}"
+                for tok, tag in emoji_tokens.items()
+            )
+            extra_emoji_hints.append(
+                f"Токены анимированных эмодзи из исходника ({legend}): "
+                "сохраняй их ТОЧНО в виде [E1], [E2] на тех же местах (в заголовке и в начале КАЖДОГО пункта списка с новой строки!)."
             )
         if emoji_list_bullet:
-            emoji_context += (
-                f"\nФирменный анимированный эмодзи для маркированных списков (ставь его в начале каждого пункта списка вместо обычной точки «•»): {emoji_list_bullet}\n"
-            )
+            b_tags = self.extract_custom_emoji_tags(emoji_list_bullet)
+            if b_tags:
+                emoji_tokens["[EB]"] = b_tags[0]
+                extra_emoji_hints.append(
+                    f"Фирменный маркер списка: [EB] ({self.strip_html_tags(b_tags[0])}) — ставь [EB] в начале каждого пункта списка с новой строки!"
+                )
         if emoji_headline:
-            emoji_context += (
-                f"\nФирменные анимированные эмодзи для начала заголовка/первого абзаца: {emoji_headline}\n"
-            )
+            h_tags = self.extract_custom_emoji_tags(emoji_headline)
+            h_toks = []
+            for idx, ht in enumerate(h_tags[:3], start=1):
+                tok = f"[EH{idx}]"
+                emoji_tokens[tok] = ht
+                h_toks.append(f"{tok} ({self.strip_html_tags(ht)})")
+            if h_toks:
+                extra_emoji_hints.append(
+                    f"Фирменные эмодзи для заголовка: {', '.join(h_toks)}."
+                )
         if custom_palette:
-            emoji_context += (
-                "\nДополнительные фирменные анимированные эмодзи канала (для акцентов):\n"
-                f"{custom_palette}\n"
+            p_tags = self.extract_custom_emoji_tags(custom_palette)
+            p_toks = []
+            for idx, pt in enumerate(p_tags[:8], start=1):
+                tok = f"[EP{idx}]"
+                emoji_tokens[tok] = pt
+                p_toks.append(f"{tok} ({self.strip_html_tags(pt)})")
+            if p_toks:
+                extra_emoji_hints.append(
+                    f"Дополнительные фирменные эмодзи: {', '.join(p_toks)}."
+                )
+
+        if link_tokens:
+            link_legend = "\n".join(f"  {tok} -> {url}" for tok, url in link_tokens.items())
+            extra_emoji_hints.append(
+                "Ссылки в исходнике (НИКОГДА не пиши сырой HTML <a href=...>, используй ТОЛЬКО токены [L1]текст[/L1]!):\n"
+                f"{link_legend}\n"
+                "Сохраняй ТОЛЬКО полезные ссылки на ИИ-сервисы/GitHub/блоги/статьи. "
+                "Полностью УДАЛЯЙ рекламные ссылки на магазины, виртуальные карты, VPN, обменники, боты и рефералки!"
             )
+
+        emoji_context = ("\n" + "\n".join(extra_emoji_hints) + "\n") if extra_emoji_hints else ""
 
         ad_rule = (
             "СТРОГИЙ ФИЛЬТР ТЕМАТИКИ, РЕКЛАМЫ И ДУБЛИКАТОВ:\n"
             "Тематика нашего канала СТРОГО ограничена 4 направлениями:\n"
             "1) Искусственный интеллект и нейросети (ИИ-модели, LLM, генераторы, агенты, промпты, ИИ-сервисы и исследования);\n"
-            "2) Халява по ИИ и IT (бесплатный доступ к нейросетям/подпискам/API, промокоды, полезные бесплатные тулзы и раздачи) — ставь \"is_freebie\": true;\n"
+            "2) Халява по ИИ и IT (бесплатный доступ к нейросетям/подпискам/API/кредитам, промокоды, полезные бесплатные тулзы) — ставь \"is_freebie\": true;\n"
             "3) Вайбкодинг (Vibe Coding) и разработка с ИИ (Cursor, Claude Code, Windsurf, Copilot, GitHub-репозитории, MCP, автоматизация);\n"
             "4) Технологии — ТОЛЬКО тесно связанные или пересекающиеся с ИИ, нейросетями, вайбкодингом и разработкой.\n\n"
             "ОБЯЗАТЕЛЬНО ОТКЛОНЯЙ ПОСТ (ставь \"is_rejected\": true и укажи причину в \"reject_reason\"), если это:\n"
-            "- ОФФТОП НЕ ПО ТЕМЕ: еда, чипсы (Lay's и т.д.), напитки, кино, сериалы, обычные игры (GTA, Dota, CS и др. без прямой связи с ИИ), "
-            "автомобили, политика, криминал, погода, бытовые новости и общие гаджеты без ИИ;\n"
-            "- ПУСТЫЕ МЕМЫ И ЩИТПОСТИНГ: картинки-приколы или шутки без полезной информационной сути по ИИ/вайбкодингу;\n"
-            "- РЕКЛАМА: реклама банков, кредиток, магазинов/маркетплейсов (например, «ЛАЧУГА» и т.п.), курсов, букмекеров, крипто-токенов, "
-            "розыгрышей за подписку или чужих Telegram-каналов/ботов;\n"
-            "- ДУБЛИКАТ: если пост рассказывает о том же самом событии, релизе, новости или халяве, что и любой из постов в списке недавно обработанных выше!"
+            "- ОФФТОП НЕ ПО ТЕМЕ: еда, чипсы, напитки, кино, сериалы, обычные игры (GTA, Dota, CS без прямой связи с ИИ), "
+            "автомобили, политика, криминал, погода, бытовые новости, обычные смартфоны/гаджеты без ИИ;\n"
+            "- ПУСТЫЕ МЕМЫ И ЩИТПОСТИНГ: картинки-приколы или шутки без полезной сути по ИИ/вайбкодингу;\n"
+            "- РЕКЛАМА: реклама банков, кредиток, магазинов/маркетплейсов, виртуальных карт, VPN, курсов, букмекеров, "
+            "крипто-токенов, розыгрышей за подписку или чужих Telegram-каналов/ботов;\n"
+            "- ДУБЛИКАТ: если пост про то же самое событие, исследование, релиз или раздачу, что и любой пункт в реестре последних 60 тем выше!"
             if filter_ads
             else 'Всегда возвращай "is_rejected": false (фильтр рекламы отключен).'
         )
 
         plain_orig_len = len(self.strip_html_tags(precleaned_original))
-        if has_media and plain_orig_len <= 900:
+        if has_media:
             length_rule = (
-                "Поскольку к посту прикреплено медиа и исходник компактный, видимая длина текста "
-                "(без учета HTML-тегов) не должна превышать 950 символов, чтобы пост вышел одним цельным сообщением."
-            )
-        elif has_media:
-            length_rule = (
-                "К посту прикреплено медиа: сохрани все важные пункты и детали, но уложи видимый текст "
-                "(без учета HTML-тегов) максимум в 980 символов, чтобы медиа и текст опубликовались ОДНИМ постом, а не двумя!"
+                "ВАЖНО ПО ДЛИНЕ (к посту прикреплено медиа): уложи итоговый текст максимум в 900 видимых символов "
+                "(чтобы картинка/альбом и текст гарантированно вышли ОДНИМ цельным постом, а не двумя!), "
+                "сохранив все ключевые цифры, факты и переносы строк."
             )
         else:
             length_rule = (
-                "Если исходный пост большой и подробный — ОБЯЗАТЕЛЬНО сохрани ВСЕ пункты, списки, детали и абзацы "
-                "полностью без сокращений и урезаний (до 3800 символов)."
+                "Если исходный пост большой и подробный — сохрани все важные пункты, списки, детали и абзацы "
+                "полностью без урезаний (до 3600 символов)."
             )
 
         extra_block = (
@@ -153,27 +282,23 @@ class AIService:
         )
 
         tech_rules = (
-            "Обязательные правила бережного сохранения структуры, очистки от нативных вставок и оформления:\n"
-            "1. СОХРАНЯЙ СТРУКТУРУ И СПИСКИ ОРИГИНАЛА 1-В-1: НЕ перекраивай композицию поста! "
-            "Если в оригинале идёт подводка и обычный список из N пунктов — сохрани все N пунктов списка БЕЗ придумывания "
-            "искусственных жирных ярлыков в начале каждого пункта (НЕ пиши от себя «• <b>Последствия:</b>», если в оригинале просто список!).\n"
-            "2. ЦИТАТЫ (<blockquote>) — ТОЛЬКО ПО ОРИГИНАЛУ: оборачивай в <blockquote>...</blockquote> или <blockquote expandable>...</blockquote> "
-            "ТОЛЬКО те блоки, которые были цитатой в исходнике. НЕ оборачивай финальный абзац в <blockquote> от себя!\n"
-            "3. ВЫРЕЗАЙ НАТИВНУЮ РЕКЛАМУ И ПОДПИСИ КАНАЛОВ ВНУТРИ ПОСТА: если в полезном посте про ИИ/технологии автор вклеил "
-            "рекламное предложение про магазин/спонсора (например: «а для клиентов ЛАЧУГИ ничего не изменится — всё станет только лучше!») — "
-            "ПОЛНОСТЬЮ УДАЛИ это рекламное предложение и ссылку на магазин! Также всегда удаляй названия каналов-доноров в конце текста "
-            "(«🙂 Не баг, а фича», «КиберТопор», «Бэкдор» и их смайлик-логотип перед названием).\n"
-            "4. ВЫРЕЗАЙ ОБЩЕНИЕ АВТОРА С АУДИТОРИЕЙ: полностью удаляй фразы автора донора, обращённые к его подписчикам: "
-            "выпрашивание реакций и лайков («50 реакций и я делаю подборку с халявой», «Накидайте 🔥», «Пишите в комментах»), "
-            "обещания («Завтра сделаю разбор», «Как я писал вчера»).\n"
-            "5. ПЛАТНЫЕ АНИМИРОВАННЫЕ ЭМОДЗИ (<tg-emoji>): сохраняй смысловые теги <tg-emoji emoji-id=\"ЧИСЛО\">эмодзи</tg-emoji> "
-            "перед заголовком и перед каждым пунктом списка (но НЕ сохраняй <tg-emoji>, который стоял рядом с названием чужого канала-донора!).\n"
-            "6. ССЫЛКИ: сохраняй полезные внешние ссылки на ИИ-сервисы, GitHub, нейронки, инструменты и статьи через "
-            '<a href="https://...">текст</a>. Удаляй ссылки на магазины-спонсоры и чужие Telegram-каналы.\n'
-            "7. РУБРИКА ХАЛЯВА: если в посте речь идет о халяве по теме ИИ/IT — поставь в JSON поле "
-            '"is_freebie": true (иначе false). Сам хэштег #халява внутрь текста НЕ пиши — система добавит его после заголовка автоматически!\n'
-            "8. Используй ТОЛЬКО HTML-теги Telegram: <b>, <i>, <u>, <s>, <code>, <pre>, <blockquote>, <blockquote expandable>, "
-            "<tg-spoiler>, <a href=\"...\">, <tg-emoji emoji-id=\"...\"> (никакого Markdown **текст** или > цитата)."
+            "Обязательные правила вёрстки, структуры и чистоты:\n"
+            "1. СТРОГО СОХРАНЯЙ АБЗАЦЫ И ПЕРЕНОСЫ СТРОК (\\n и \\n\\n): НИКОГДА не склеивай текст или пункты списка в одну сплошную строку! "
+            "Каждый пункт списка ОБЯЗАТЕЛЬНО начинается с новой строки (\\n). Разделяй смысловые абзацы пустой строкой (\\n\\n).\n"
+            "2. СОХРАНЯЙ СТРУКТУРУ СПИСКОВ 1-В-1: если в оригинале обычный список пунктов — оставь чистые пункты с новой строки, "
+            "НЕ придумывай искусственные жирные ярлыки вроде «• <b>Последствия:</b>».\n"
+            "3. ЦИТАТЫ (<blockquote>) — ТОЛЬКО ПО ОРИГИНАЛУ: оборачивай в <blockquote> или <blockquote expandable> "
+            "ТОЛЬКО те блоки, которые были цитатой в исходнике. НЕ оборачивай обычный последний абзац в <blockquote>!\n"
+            "4. ЧИСТОТА ОТ РЕКЛАМЫ И ФУТЕРОВ ДОНОРОВ: ПОЛНОСТЬЮ УДАЛЯЙ любые подписи чужих каналов, строки с разделителем «|» "
+            "(«иишко | Чат | Бесплатное API», «Не баг, а фича»), рекламу виртуальных карт/VPN/магазинов («ЛАЧУГА» и др.) "
+            "и общение автора с аудиторией («50 реакций и я делаю...», «Пишите в комментах»).\n"
+            "5. БЕЗОПАСНЫЕ ТОКЕНЫ: НЕ пиши сырые HTML-теги <tg-emoji> или <a href=\"...\"> — используй ТОЛЬКО переданные токены "
+            "[E1], [E2], [EB], [EH1] и [L1]текст[/L1]! Из HTML-тегов используй только <b>, <i>, <u>, <s>, <code>, <pre>, "
+            "<blockquote>, <blockquote expandable>, <tg-spoiler> (без Markdown ** или >).\n"
+            "6. РУБРИКА ХАЛЯВА: если в посте речь про халяву по ИИ/IT (бесплатные API-кредиты, гранты, подписки, раздачи, "
+            "промокоды, полностью бесплатный инструмент) — ставь \"is_freebie\": true (сам хэштег #халява не пиши).\n"
+            "7. ПОЛЕ topic_summary: обязательно напиши в 1 короткое предложение на русском (8–15 слов) суть новости "
+            "(кто/что выпустил/сделал и главная цифра/факт) — это используется для точной защиты от дубликатов."
         )
 
         system_prompt = (
@@ -184,27 +309,63 @@ class AIService:
             f"{ad_rule}\n"
             f"{recent_context}"
             f"{extra_block}\n"
-            "Ответь СТРОГО валидным JSON-объектом без обёрток ```json и лишнего текста:\n"
+            "Ответь СТРОГО валидным JSON-объектом без обёрток ```json:\n"
             "{\n"
             '  "is_rejected": false,\n'
             '  "reject_reason": "",\n'
             '  "is_freebie": false,\n'
-            '  "rewritten_text": "Бережно отредактированный текст без подписей доноров, без нативной рекламы и без выпрашивания реакций"\n'
+            '  "topic_summary": "Краткая суть новости в 1 предложение на русском",\n'
+            '  "rewritten_text": "<b>Заголовок</b>\\n\\nАбзац 1.\\n\\nСписок:\\n[E2] Пункт 1\\n[E2] Пункт 2"\n'
             "}"
         )
 
+        user_payload = f"Исходный текст поста (источник: {source_title or 'канал'}):\n\n{tokenized_original}"
         raw_response = await self._call_llm(
             system_prompt=system_prompt,
-            user_text=f"Исходный текст поста (с HTML-разметкой оригинала):\n\n{precleaned_original}",
+            user_text=user_payload,
         )
 
-        parsed = self._parse_json_response(raw_response, fallback_text=precleaned_original)
+        parsed = self._parse_json_response(raw_response, fallback_text=tokenized_original)
         if parsed.is_rejected:
             return parsed
 
-        cleaned_text = self.strip_donor_watermarks(parsed.rewritten_text, donor_titles=donor_titles)
+        # Страховка от оборванного ответа слабой модели (например, <25% длины оригинала или битый обрывок тега)
+        cand_vis_len = self.visible_length(parsed.rewritten_text)
+        if (
+            (plain_orig_len >= 120 and cand_vis_len < max(35, int(plain_orig_len * 0.22)))
+            or re.search(r"<tg-emoji\b[^>]*$", parsed.rewritten_text, flags=re.IGNORECASE)
+        ):
+            logger.warning(
+                "Обнаружен подозрительно оборванный ответ ИИ (len=%d при оригинале %d), выполняем повторный запрос...",
+                cand_vis_len,
+                plain_orig_len,
+            )
+            try:
+                raw_retry = await self._call_llm(
+                    system_prompt=system_prompt,
+                    user_text=user_payload,
+                    skip_primary=True,
+                )
+                parsed_retry = self._parse_json_response(raw_retry, fallback_text=tokenized_original)
+                if parsed_retry.is_rejected:
+                    return parsed_retry
+                if self.visible_length(parsed_retry.rewritten_text) > cand_vis_len:
+                    parsed = parsed_retry
+            except Exception as retry_exc:
+                logger.warning("Повторный запрос при оборванном ответе не удался: %s", retry_exc)
+
+        # Разворачиваем безопасные токены [E1], [L1]...[/L1] обратно в чистый Telegram HTML
+        detokenized = self._detokenize_special_tags(
+            parsed.rewritten_text, emoji_tokens, link_tokens
+        )
+
+        cleaned_text = self.strip_donor_watermarks(
+            detokenized, source_title=source_title, donor_titles=donor_titles
+        )
         cleaned_text = self._sanitize_html_and_links(cleaned_text)
-        cleaned_text = self.strip_donor_watermarks(cleaned_text, donor_titles=donor_titles)
+        cleaned_text = self.strip_donor_watermarks(
+            cleaned_text, source_title=source_title, donor_titles=donor_titles
+        )
         cleaned_text = self._restore_dropped_custom_emojis(
             cleaned_text,
             precleaned_original,
@@ -212,17 +373,26 @@ class AIService:
             emoji_list_bullet=emoji_list_bullet,
             emoji_headline=emoji_headline,
         )
+        # Программное восстановление переносов строк в списках и абзацев (против слипшихся простыней!)
+        cleaned_text = self._normalize_post_layout(cleaned_text, precleaned_original)
+
         if parsed.is_freebie or self.has_freebie_tag(cleaned_text):
             cleaned_text = self.set_freebie_tag(cleaned_text, enabled=True)
 
         if signature and signature.strip():
             cleaned_text = f"{cleaned_text}\n\n{signature.strip()}".strip()
 
+        topic_summary = parsed.topic_summary.strip()
+        if not topic_summary:
+            first_plain = self.strip_html_tags(cleaned_text).splitlines()[0] if cleaned_text else ""
+            topic_summary = first_plain[:180]
+
         return AIResult(
             is_rejected=False,
             reject_reason="",
             rewritten_text=cleaned_text,
             is_freebie=parsed.is_freebie or self.has_freebie_tag(cleaned_text),
+            topic_summary=topic_summary,
         )
 
     def _resolve_proxy(self) -> str | None:
@@ -259,25 +429,31 @@ class AIService:
                             candidates.append(name)
                 logger.info("Доступные бесплатные модели Google AI (Hydrogen/Flash/Gemma): %s", candidates)
 
-                # Приоритет: gemini-4-hydrogen -> сверхбыстрые 3.5/3.1 flash-lite -> 3.5-flash -> отдельный пул Gemma (14400 req/day)
+                # Приоритет КАЧЕСТВУ: gemini-4-hydrogen -> полноценные 3.8/3.7/3.6/3.5 Flash -> Gemma 4 31B -> flash-lite (только последний резерв!)
                 def _model_rank(name: str) -> tuple[int, str]:
                     if name == "gemini-4-hydrogen" or "hydrogen" in name:
                         return (0, name)
-                    if name == "gemini-3.5-flash-lite":
+                    if name == "gemini-3.8-flash":
                         return (1, name)
-                    if name == "gemini-3.1-flash-lite":
+                    if name == "gemini-3.7-flash":
                         return (2, name)
-                    if name in ("gemini-flash-lite-latest", "gemini-flash-latest"):
+                    if name == "gemini-3.6-flash":
                         return (3, name)
                     if name == "gemini-3.5-flash":
                         return (4, name)
                     if "gemma-4" in name:
                         return (5, name)
-                    if "gemma-3" in name or "gemma" in name:
+                    if name == "gemini-flash-latest":
                         return (6, name)
-                    if "preview" in name or "3.8" in name or "3.7" in name:
+                    if "gemma-3" in name or "gemma" in name:
+                        return (7, name)
+                    if name == "gemini-3.5-flash-lite":
                         return (8, name)
-                    return (7, name)
+                    if name == "gemini-3.1-flash-lite":
+                        return (9, name)
+                    if name == "gemini-flash-lite-latest":
+                        return (10, name)
+                    return (11, name)
 
                 candidates.sort(key=_model_rank)
                 self._discovered_gemini_fallbacks = candidates
@@ -286,9 +462,13 @@ class AIService:
             logger.warning("Не удалось получить список моделей Gemini: %s", exc)
             return []
 
-    async def _call_llm(self, system_prompt: str, user_text: str) -> str:
+    async def _call_llm(
+        self, system_prompt: str, user_text: str, skip_primary: bool = False
+    ) -> str:
         if self.config.ai_provider == "gemini" and "googleapis.com" in self.config.ai_base_url:
-            return await self._call_gemini_native(system_prompt, user_text)
+            return await self._call_gemini_native(
+                system_prompt, user_text, skip_primary=skip_primary
+            )
         return await self._call_openai_compatible(system_prompt, user_text)
 
     async def _call_gemini_single(
@@ -316,19 +496,21 @@ class AIService:
                     "is_rejected": {"type": "BOOLEAN"},
                     "reject_reason": {"type": "STRING"},
                     "is_freebie": {"type": "BOOLEAN"},
+                    "topic_summary": {"type": "STRING"},
                     "rewritten_text": {"type": "STRING"},
                 },
                 "required": [
                     "is_rejected",
                     "reject_reason",
                     "is_freebie",
+                    "topic_summary",
                     "rewritten_text",
                 ],
             }
         if (
             use_low_thinking
             and not is_gemma
-            and ("hydrogen" in model or "4" in model or "3.8" in model or "3.7" in model)
+            and ("hydrogen" in model or "4" in model or "3.8" in model or "3.7" in model or "3.6" in model)
         ):
             gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
 
@@ -367,67 +549,61 @@ class AIService:
             logger.info("Gemini (%s) ответил за %.2f сек", model, elapsed)
             return "\n".join(texts).strip()
 
-    async def _call_gemini_native(self, system_prompt: str, user_text: str) -> str:
+    async def _call_gemini_native(
+        self, system_prompt: str, user_text: str, skip_primary: bool = False
+    ) -> str:
         """
         Вызов нативного REST API Google Gemini.
-        Всегда пробует основную модель (self.config.ai_model, например gemini-4-hydrogen) первой
-        с быстрым повтором при временном 503, и НЕ перезаписывает self.config.ai_model при разовом фоллбэке!
+        Пробует основную модель (gemini-4-hydrogen) первой с коротким таймаутом,
+        а при 503/429 быстро переключается на умные модели (3.8/3.7/3.6/3.5 Flash -> Gemma 4 31B -> flash-lite).
         """
         proxy = self._resolve_proxy()
         primary_model = self.config.ai_model.removeprefix("models/")
 
         async with aiohttp.ClientSession() as session:
-            try:
-                return await self._call_gemini_single(
-                    session, primary_model, system_prompt, user_text, proxy, use_low_thinking=True, use_json_schema=True, timeout_sec=28.0
-                )
-            except (asyncio.TimeoutError, Exception) as first_err:
-                err_lower = str(first_err).lower()
-                # Если временный всплеск нагрузки HTTP 503 на основной модели — ждём 1.5 сек и пробуем её ещё раз
-                if "503" in err_lower or "unavailable" in err_lower or "high demand" in err_lower:
-                    await asyncio.sleep(1.5)
-                    try:
-                        return await self._call_gemini_single(
-                            session, primary_model, system_prompt, user_text, proxy, use_low_thinking=True, use_json_schema=True, timeout_sec=28.0
-                        )
-                    except Exception as retry_err:
-                        first_err = retry_err
-                        err_lower = str(first_err).lower()
+            first_err: Exception = RuntimeError("Primary model skipped")
+            if not skip_primary:
+                try:
+                    return await self._call_gemini_single(
+                        session, primary_model, system_prompt, user_text, proxy, use_low_thinking=True, use_json_schema=True, timeout_sec=16.0
+                    )
+                except (asyncio.TimeoutError, Exception) as exc:
+                    first_err = exc
+                    err_lower = str(first_err).lower()
+                    logger.warning("Первичная модель %s временно недоступна (%s: %s), используем резервную модель на этот запрос...", primary_model, type(first_err).__name__, first_err)
+                    if "thinking" in err_lower or "schema" in err_lower or "mime" in err_lower:
+                        try:
+                            return await self._call_gemini_single(
+                                session, primary_model, system_prompt, user_text, proxy, use_low_thinking=False, use_json_schema=False, timeout_sec=16.0
+                            )
+                        except Exception:
+                            pass
 
-                logger.warning("Первичная модель %s временно недоступна (%s: %s), используем резервную модель на этот запрос...", primary_model, type(first_err).__name__, first_err)
-                # Если ошибка 400 из-за thinkingConfig или responseSchema — пробуем ту же модель с упрощенным config
-                if "thinking" in err_lower or "schema" in err_lower or "mime" in err_lower:
-                    try:
-                        return await self._call_gemini_single(
-                            session, primary_model, system_prompt, user_text, proxy, use_low_thinking=False, use_json_schema=False, timeout_sec=25.0
-                        )
-                    except Exception:
-                        pass
+            fallbacks = await self._discover_gemini_models(session, proxy)
+            last_err: Exception = first_err
+            for fb_model in fallbacks:
+                if fb_model == primary_model or "2.5" in fb_model or "omni" in fb_model:
+                    continue
+                if skip_primary and "lite" in fb_model and any("lite" not in m and m != primary_model for m in fallbacks):
+                    continue
+                try:
+                    return await self._call_gemini_single(
+                        session, fb_model, system_prompt, user_text, proxy, use_low_thinking=True, use_json_schema=True, timeout_sec=16.0
+                    )
+                except Exception as fb_err:
+                    fb_lower = str(fb_err).lower()
+                    if "schema" in fb_lower or "mime" in fb_lower or "developer instruction" in fb_lower or "thinking" in fb_lower:
+                        try:
+                            return await self._call_gemini_single(
+                                session, fb_model, system_prompt, user_text, proxy, use_low_thinking=False, use_json_schema=False, timeout_sec=16.0
+                            )
+                        except Exception as fb_err2:
+                            fb_err = fb_err2
+                    logger.warning("Резервная модель %s не сработала: %s: %s", fb_model, type(fb_err).__name__, fb_err)
+                    if "429" not in str(fb_err) or "429" in str(first_err):
+                        last_err = fb_err
 
-                fallbacks = await self._discover_gemini_models(session, proxy)
-                last_err: Exception = first_err
-                for fb_model in fallbacks:
-                    if fb_model == primary_model or "2.5" in fb_model or "omni" in fb_model:
-                        continue
-                    try:
-                        return await self._call_gemini_single(
-                            session, fb_model, system_prompt, user_text, proxy, use_low_thinking=True, use_json_schema=True, timeout_sec=16.0
-                        )
-                    except Exception as fb_err:
-                        fb_lower = str(fb_err).lower()
-                        if "schema" in fb_lower or "mime" in fb_lower or "developer instruction" in fb_lower:
-                            try:
-                                return await self._call_gemini_single(
-                                    session, fb_model, system_prompt, user_text, proxy, use_low_thinking=False, use_json_schema=False, timeout_sec=16.0
-                                )
-                            except Exception as fb_err2:
-                                fb_err = fb_err2
-                        logger.warning("Резервная модель %s не сработала: %s: %s", fb_model, type(fb_err).__name__, fb_err)
-                        # Не затираем реальную ошибку 503 ошибкой 429 от экспериментальных превью-моделей
-                        if "429" not in str(fb_err) or "429" in str(first_err):
-                            last_err = fb_err
-
-                raise RuntimeError(f"{type(last_err).__name__}: {last_err}") from last_err
+            raise RuntimeError(f"{type(last_err).__name__}: {last_err}") from last_err
 
     async def _call_openai_compatible(self, system_prompt: str, user_text: str) -> str:
         url = f"{self.config.ai_base_url}/chat/completions"
@@ -524,6 +700,7 @@ class AIService:
                         reject_reason=str(obj.get("reject_reason", "")),
                         rewritten_text=str(obj.get("rewritten_text", "")).strip(),
                         is_freebie=bool(obj.get("is_freebie", False)),
+                        topic_summary=str(obj.get("topic_summary", "")).strip(),
                     )
             except Exception:
                 pass
@@ -532,12 +709,13 @@ class AIService:
         m_rej = re.search(r'"is_rejected"\s*:\s*(true|false)', cleaned, flags=re.IGNORECASE)
         m_free = re.search(r'"is_freebie"\s*:\s*(true|false)', cleaned, flags=re.IGNORECASE)
         m_reason = re.search(r'"reject_reason"\s*:\s*"((?:[^"\\]|\\.)*)"', cleaned, flags=re.DOTALL)
+        m_topic = re.search(r'"topic_summary"\s*:\s*"((?:[^"\\]|\\.)*)"', cleaned, flags=re.DOTALL)
         m_rt = re.search(r'"rewritten_text"\s*:\s*"', cleaned)
 
         if m_rt:
             tail = cleaned[m_rt.end():]
             next_key = re.search(
-                r'"\s*,\s*"(?:is_rejected|reject_reason|is_freebie)"\s*:',
+                r'"\s*,\s*"(?:is_rejected|reject_reason|is_freebie|topic_summary)"\s*:',
                 tail,
             )
             if next_key:
@@ -556,6 +734,7 @@ class AIService:
                     reject_reason=cls._decode_json_string_fragment(m_reason.group(1)) if m_reason else "",
                     rewritten_text=decoded_text,
                     is_freebie=(m_free.group(1).lower() == "true") if m_free else False,
+                    topic_summary=cls._decode_json_string_fragment(m_topic.group(1)) if m_topic else "",
                 )
 
         # 3. Если ИИ вернул вообще не JSON, но там нет обрывков JSON-ключей — берём текст; иначе — оригинал!
@@ -566,6 +745,7 @@ class AIService:
                 reject_reason=cls._decode_json_string_fragment(m_reason.group(1)) if m_reason else "",
                 rewritten_text=fallback_text.strip(),
                 is_freebie=(m_free.group(1).lower() == "true") if m_free else False,
+                topic_summary=cls._decode_json_string_fragment(m_topic.group(1)) if m_topic else "",
             )
 
         return AIResult(
@@ -573,6 +753,7 @@ class AIService:
             reject_reason="",
             rewritten_text=cleaned or fallback_text,
             is_freebie=False,
+            topic_summary="",
         )
 
     @staticmethod
@@ -906,31 +1087,60 @@ class AIService:
         plain = re.sub(r"</?[a-zA-Z0-9_-]+(?:\s+[^>]*)?>", "", text)
         return len(_html.unescape(plain))
 
+    @staticmethod
+    def _dhash_hamming(h1: str, h2: str) -> int:
+        try:
+            return (int(h1, 16) ^ int(h2, 16)).bit_count()
+        except Exception:
+            return 64
+
+    @staticmethod
+    def _extract_normalized_urls(text: str) -> set[str]:
+        """Извлекает внешние URL (не t.me) без utm/ref параметров для детекции кросс-канальных дублей."""
+        urls: set[str] = set()
+        raw_urls = re.findall(r"https?://[^\s\"'<>)\]]+", text, flags=re.IGNORECASE)
+        for u in raw_urls:
+            low = u.lower().rstrip(".,;:!?")
+            if "t.me/" in low or "telegram.me/" in low:
+                continue
+            # Убираем протокол, www., query-мусор (utm_*, ref, fbclid) и хэш
+            cleaned = re.sub(r"^https?://(?:www\.)?", "", low)
+            base, _, query = cleaned.partition("?")
+            base = base.split("#")[0].rstrip("/")
+            # Пропускаем слишком общие корневые домены без пути (например, просто github.com или google.com)
+            if "/" not in base:
+                continue
+            if query:
+                kept_params = [
+                    p
+                    for p in query.split("&")
+                    if p and not re.match(r"^(?:utm_|ref=|fbclid=|gclid=|yclid=|si=|s=|t=|feature=)", p)
+                ]
+                if kept_params:
+                    base = f"{base}?{'&'.join(sorted(kept_params))}"
+            urls.add(base)
+        return urls
+
     @classmethod
     def strip_donor_watermarks(
-        cls, text: str, donor_titles: list[str] | None = None
+        cls,
+        text: str,
+        source_title: str = "",
+        donor_titles: list[str] | None = None,
     ) -> str:
         """
         Вырезает:
-        1) Подписи каналов-доноров («🙂 Не баг, а фича», «КиберТопор», «Бэкдор» и др.)
-           вместе с предшествующим им смайликом / <tg-emoji> и ссылкой на t.me/...;
-        2) Выпрашивание реакций и общение автора донора с аудиторией («50 реакций и я делаю подборку...»).
+        1) Подписи и рекламные футеры каналов-доноров в конце поста (включая «иишко | Чат | Бесплатное API»,
+           «🔥 Виртуальные карты для подписок», «🙂 Не баг, а фича», «КиберТопор», «Бэкдор» и т.д.)
+           вместе с предшествующим им лого-смайликом / <tg-emoji> и гиперссылками;
+        2) Встроенную нативную рекламу магазинов (ЛАЧУГА и др.) и выпрашивание реакций («50 реакций и я...»).
         """
         if not text:
             return ""
 
         out = text
 
-        # 1. Удаляем связку: (опциональный <tg-emoji> или смайлик/тире) + ссылка <a href="t.me/...">Название канала</a>
-        out = re.sub(
-            r'(?:[ \t]*<tg-emoji\b[^>]*>[^<]*?</tg-emoji>|[ \t]*[🙂😉😎🔥⚡️👉👇📌•|—\-~])*'
-            r'[ \t]*<a\s+href=["\'](?:https?://)?(?:t\.me|telegram\.me)/[^"\']*["\'][^>]*>[^<]*?</a>',
-            "",
-            out,
-            flags=re.IGNORECASE,
-        )
-
-        # 2. Удаляем известные названия каналов-доноров (в конце поста или отдельной строкой) вместе со смайликом перед ними
+        # 0. Собираем словарь известных названий каналов-доноров
         known_donors = {
             "Не баг, а фича",
             "КиберТопор",
@@ -948,31 +1158,112 @@ class AIService:
             "Александр Бубнов [ex. ИИШНЫЙ]",
             "Александр Бубнов",
             "ИИШНЫЙ",
+            "иишко",
             "SGX",
             "выф",
         }
+        if source_title and len(source_title.strip()) >= 3:
+            known_donors.add(source_title.strip())
         if donor_titles:
             for dt in donor_titles:
                 if dt and len(dt.strip()) >= 3:
                     known_donors.add(dt.strip())
 
+        # 1. Идём снизу вверх по последним строкам (футер канала) и удаляем строки с подписями/рекламой/навигацией
+        footer_ad_re = re.compile(
+            r"(?:"
+            r"виртуальн\w*\s+карт"
+            r"|оплат\w*\s+(?:зарубежн\w*\s+)?подпис"
+            r"|купить\s+подпис"
+            r"|деш[её]в\w*\s+подпис"
+            r"|подписк\w*\s+без\s+наценк"
+            r"|наш\s+(?:чат|бот|канал|впн|vpn|сайт|магазин)"
+            r"|(?:чат|бот|предложк\w*|реклам\w*|сотрудничеств\w*)\s*\|"
+            r"|\|\s*(?:чат|бот|предложк\w*|реклам\w*|сотрудничеств\w*|бесплатн\w*\s+api|канал|резерв|подпис)"
+            r"|подписывай(?:тесь|ся)|подпишись\s+на"
+            r"|по\s+вопросам\s+реклам"
+            r"|реклама\.?\s*(?:ооо|ип|erid)"
+            r"|\berid\s*[:=]"
+            r"|источник\s*:\s*(?:@|https?://t\.me)"
+            r"|читать\s+далее\s+в"
+            r"|больше\s+(?:новостей|полезного)\s+в"
+            r")",
+            flags=re.IGNORECASE,
+        )
+
+        lines = out.splitlines()
+        checked_non_empty = 0
+        while lines and checked_non_empty < 6:
+            last_raw = lines[-1]
+            if not last_raw.strip():
+                lines.pop()
+                continue
+            plain_line = cls.strip_html_tags(last_raw).strip()
+            plain_low = plain_line.lower()
+            is_footer = False
+
+            # а) Короткая строка с разделителем '|' (навигационный футер вида «💀 иишко | Чат | Бесплатное API»)
+            if "|" in plain_line and len(plain_line) <= 95:
+                parts = [p.strip() for p in plain_line.split("|") if p.strip()]
+                if len(parts) >= 2 and all(len(p) <= 35 for p in parts):
+                    is_footer = True
+
+            # б) Строка содержит стоп-маркеры рекламного футера (виртуальные карты, наш чат, erid и т.п.)
+            if not is_footer and len(plain_line) <= 130 and footer_ad_re.search(plain_line):
+                is_footer = True
+
+            # в) Строка состоит из ссылки на t.me / telegram.me или упоминания @канала
+            if not is_footer and len(plain_line) <= 110 and re.search(
+                r'(?:href=["\'](?:https?://)?(?:t\.me|telegram\.me)/|https?://(?:t\.me|telegram\.me)/|@[a-zA-Z0-9_]{4,32})',
+                last_raw,
+                flags=re.IGNORECASE,
+            ):
+                # Проверяем, что строка короткая — это именно подпись/ссылка в хвосте, а не абзац новости
+                if len(plain_line) <= 75:
+                    is_footer = True
+
+            # г) Короткая строка в хвосте содержит название текущего или известного донора
+            if not is_footer and len(plain_line) <= 85:
+                for title in known_donors:
+                    if title.lower() in plain_low:
+                        is_footer = True
+                        break
+
+            if is_footer:
+                lines.pop()
+                checked_non_empty += 1
+            else:
+                break
+
+        out = "\n".join(lines)
+
+        # 2. Удаляем встроенные связки: (<tg-emoji> или смайлик) + <a href="t.me/...">Название канала</a>
+        out = re.sub(
+            r'(?:[ \t]*<tg-emoji\b[^>]*>[^<]*?</tg-emoji>|[ \t]*[🙂😉😎💀🔥⚡️👉👇📌•|—\-~])*'
+            r'[ \t]*<a\s+href=["\'](?:https?://)?(?:t\.me|telegram\.me)/[^"\']*["\'][^>]*>[^<]*?</a>',
+            "",
+            out,
+            flags=re.IGNORECASE,
+        )
+
+        # 3. Удаляем известные названия каналов-доноров в самом конце текста (даже если в конце последнего предложения)
         for title in sorted(known_donors, key=len, reverse=True):
             esc_title = re.escape(title)
-            # В конце текста или строки: (<tg-emoji>... или любой смайлик) + Название донора в конце поста
             out = re.sub(
-                rf"(?:[ \t\n]*(?:<tg-emoji\b[^>]*>[^<]*?</tg-emoji>|[^\w\s<>\"'.,!?;:(){{\}}\[\]]+))?[ \t]*(?:<(?:b|strong|i|em)>)?{esc_title}(?:</(?:b|strong|i|em)>)?[ \t.!]*$",
+                rf"(?:[ \t\n]*(?:<tg-emoji\b[^>]*>[^<]*?</tg-emoji>|[^\w\s<>\"'.,!?;:(){{\}}\[\]]+))?[ \t]*(?:<(?:b|strong|i|em)>)?{esc_title}(?:</(?:b|strong|i|em)>)?(?:[ \t]*\|[^\n]{{0,60}})?[ \t.!]*$",
                 "",
                 out,
                 flags=re.IGNORECASE,
             )
 
-        # 3. Удаляем выпрашивание реакций/комментариев и обещания автора чужого канала
-        reaction_patterns = [
+        # 4. Удаляем выпрашивание реакций/комментариев и встроенные рекламные вставки (например, ЛАЧУГА)
+        inline_spam_patterns = [
             r"[^\n.!?]*\b\d+\s*(?:реакци[йяи]|лайк(?:ов|а)?|огоньк(?:ов|а)?|буст(?:ов|а)?)\s+и\s+(?:я|мы)\b[^\n.!?]*[.!?]?",
-            r"[^\n.!?]*\b(?:набер[её]м|накидайте|ставьте|жду)\s+\d*\s*(?:реакци[йяи]|лайк(?:ов|а)?|огоньк(?:ов|а)?|🔥|❤️|👍)[^\n.!?]*[.!?]?",
+            r"[^\n.!?]*\b(?:набер[её]м|накидайте|ставьте|жду|давайте)\s+\d*\s*(?:реакци[йяи]|лайк(?:ов|а)?|огоньк(?:ов|а)?|🔥|❤️|👍)[^\n.!?]*[.!?]?",
             r"[^\n.!?]*\bпишите\s+в\s+комментар(?:иях|ии)\b[^\n.!?]*[.!?]?",
+            r"[^\n.!?]*\b(?:лачуг[аиуе]|lachuga\.shop)\b[^\n.!?]*[.!?]?",
         ]
-        for pat in reaction_patterns:
+        for pat in inline_spam_patterns:
             out = re.sub(pat, "", out, flags=re.IGNORECASE)
 
         out = "\n".join(line.rstrip() for line in out.splitlines())
@@ -980,24 +1271,159 @@ class AIService:
         return out.strip()
 
     @classmethod
+    def _normalize_post_layout(cls, text: str, original_text: str = "") -> str:
+        """
+        Защита от «слипшихся простыней» текста (как в постах Вайб-кодинга):
+        1. Если пункты списка с маркером '—', '•' или <tg-emoji ...>—</tg-emoji> склеились
+           в одну строку ('... : — Пункт 1. — Пункт 2. — Пункт 3.'), расставляет переносы строк!
+        2. Если в оригинале были абзацы (\n\n), а ИИ склеил длинный пост (>360 симв.) в 1 сплошной блок,
+           аккуратно разделяет заголовок/лид и блок списка пустыми строками.
+        """
+        if not text:
+            return ""
+        out = text.replace("\r\n", "\n")
+
+        # 1. Если на одной строке стоит 2+ маркера <tg-emoji ...>(—|•|▪|🔹|🔸|-)</tg-emoji> — ставим \n перед каждым
+        bullet_emoji_re = re.compile(
+            r'(<tg-emoji\s+emoji-id="\d+">\s*(?:—|–|•|▪|▪️|▫|▫️|🔹|🔸|🔻|🔺|-|\*)\s*</tg-emoji>)',
+            flags=re.IGNORECASE,
+        )
+        new_lines: list[str] = []
+        for line in out.splitlines():
+            # Проверяем склеенные кастомные эмодзи-буллеты на одной строке
+            em_matches = list(bullet_emoji_re.finditer(line))
+            if len(em_matches) >= 2:
+                # Ставим \n перед каждым таким маркером, если перед ним не начало строки
+                line = re.sub(
+                    r'(?<!^)(?<!\n)[ \t]+(<tg-emoji\s+emoji-id="\d+">\s*(?:—|–|•|▪|▪️|▫|▫️|🔹|🔸|🔻|🔺|-|\*)\s*</tg-emoji>)',
+                    r"\n\1",
+                    line,
+                    flags=re.IGNORECASE,
+                )
+            elif len(em_matches) == 1 and re.search(r":\s*" + bullet_emoji_re.pattern, line):
+                line = re.sub(
+                    r":\s*(<tg-emoji\s+emoji-id=\"\d+\">\s*(?:—|–|•|▪|▪️|▫|▫️|🔹|🔸|🔻|🔺|-|\*)\s*</tg-emoji>)",
+                    r":\n\1",
+                    line,
+                    flags=re.IGNORECASE,
+                )
+
+            # Проверяем склеенные текстовые маркеры '• ' или ': — ... . — ...'
+            if line.count(" • ") >= 2 or re.search(r":\s*•\s+", line):
+                line = re.sub(r"(?<!^)[ \t]+•[ \t]+", "\n• ", line)
+            # Паттерн как на скринах Вайб-кодинга: «характеристики: — Пункт 1. — Пункт 2. — Пункт 3.»
+            if re.search(r"(?:[:.!?])\s+—\s+[A-ZА-ЯЁ0-9]", line) and len(
+                re.findall(r"(?:[:.!?])\s+—\s+[A-ZА-ЯЁ0-9]", line)
+            ) >= 2:
+                line = re.sub(r"([:.!?])[ \t]+(—[ \t]+[A-ZА-ЯЁ0-9])", r"\1\n\2", line)
+
+            new_lines.append(line)
+
+        out = "\n".join(new_lines)
+
+        # Всегда отделяем подводку к списку (например, «... модель Google. Основные характеристики:\n— ...») пустой строкой
+        out = re.sub(
+            r"([.!?])[ \t]+([^\n.!?]{4,95}:\n(?:<tg-emoji|•|—|-|\d+\.))",
+            r"\1\n\n\2",
+            out,
+        )
+
+        # 2. Если пост длинный (>360 видимых символов), в нём нет НИ ОДНОГО переноса абзаца (\n\n),
+        #    и он состоит из 1–2 гигантских абзацев — аккуратно добавляем воздух перед списком и после жирного заголовка
+        if cls.visible_length(out) >= 360 and "\n\n" not in out:
+            # После строки-заголовка в <b>...</b>
+            out = re.sub(
+                r"^((?:<tg-emoji[^>]*>.*?</tg-emoji>\s*)?<b>[^<\n]{6,140}</b>)\n(?!\n)",
+                r"\1\n\n",
+                out,
+                count=1,
+            )
+            # Если всё ещё 0 пустых строк и нет списков — разбиваем сплошную стену текста на 2–3 абзаца по ~280 симв.
+            if "\n\n" not in out and "\n" not in out:
+                sentences = re.split(r"(?<=[.!?])\s+(?=[A-ZА-ЯЁ«\"<])", out)
+                if len(sentences) >= 4:
+                    paras: list[str] = []
+                    buf: list[str] = []
+                    buf_len = 0
+                    for s in sentences:
+                        buf.append(s)
+                        buf_len += cls.visible_length(s)
+                        if buf_len >= 260 and len(buf) >= 2:
+                            paras.append(" ".join(buf))
+                            buf = []
+                            buf_len = 0
+                    if buf:
+                        paras.append(" ".join(buf))
+                    if len(paras) >= 2:
+                        out = "\n\n".join(paras)
+
+        out = re.sub(r"\n{3,}", "\n\n", out)
+        return out.strip()
+
+    @classmethod
     def is_programmatic_duplicate(
-        cls, candidate_text: str, recent_pairs: list[tuple[str, str]]
+        cls,
+        candidate_text: str,
+        recent_rows: list[tuple],
+        candidate_hashes: list[str] | None = None,
     ) -> tuple[bool, str]:
-        """Быстрая проверка на дубликаты по словам и символьным 4-граммам против последних 80 постов."""
+        """
+        Трёхуровневая быстрая программная дедупликация против последних 150 постов:
+        1) Совпадение перцептивных dHash картинок (расстояние Хэмминга <= 6 из 64 бит);
+        2) Совпадение нормализованных внешних URL (без utm/ref);
+        3) Совпадение стеммированных слов (русский+английский) и символьных 4-грамм.
+        """
+        stop_words = {
+            "это", "как", "что", "для", "при", "или", "уже", "все", "всё", "еще", "ещё",
+            "без", "под", "над", "про", "так", "там", "тут", "вот", "его", "она", "они",
+            "был", "была", "были", "будет", "можно", "нужно", "очень", "только", "чтобы",
+            "после", "перед", "через", "более", "менее", "также", "теперь", "может", "могут",
+            "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have",
+        }
+
         def _tokenize(raw: str) -> tuple[set[str], set[str]]:
             plain = cls.strip_html_tags(raw).lower()
             plain = re.sub(r"https?://\S+", "", plain)
-            words = {w for w in re.findall(r"[a-zа-яё0-9]{3,}", plain) if len(w) >= 3}
+            raw_words = re.findall(r"[a-zа-яё0-9]{3,}", plain)
+            stems: set[str] = set()
+            for w in raw_words:
+                if w in stop_words:
+                    continue
+                # Простой стемминг: отсекаем окончания длинных русских/английских слов
+                stems.add(w[:6] if len(w) >= 7 else (w[:5] if len(w) >= 6 else w))
             compact = re.sub(r"[^a-zа-яё0-9]", "", plain)
             ngrams = {compact[i : i + 4] for i in range(max(0, len(compact) - 3))}
-            return words, ngrams
+            return stems, ngrams
 
+        cand_urls = cls._extract_normalized_urls(candidate_text)
         cand_words, cand_ngrams = _tokenize(candidate_text)
-        if len(cand_words) < 5 and len(cand_ngrams) < 15:
-            return False, ""
+        cand_hashes = [h for h in (candidate_hashes or []) if h]
 
-        for orig_prev, rew_prev in recent_pairs:
-            for prev in (orig_prev, rew_prev):
+        for row in recent_rows:
+            if len(row) >= 4:
+                orig_prev, rew_prev, topic_prev, prev_hashes = row[0], row[1], row[2], row[3]
+            else:
+                orig_prev, rew_prev = row[0], row[1]
+                topic_prev, prev_hashes = "", []
+
+            # 1. Проверка визуального совпадения картинок (dHash)
+            if cand_hashes and prev_hashes:
+                for ch in cand_hashes:
+                    for ph in prev_hashes:
+                        if cls._dhash_hamming(ch, ph) <= 6:
+                            return True, "Программный фильтр: дубликат по изображению (dHash)"
+
+            # 2. Проверка совпадения внешних ссылок (одна и та же статья/GitHub/релиз)
+            if cand_urls:
+                prev_urls = cls._extract_normalized_urls(f"{orig_prev}\n{rew_prev}")
+                shared_urls = cand_urls & prev_urls
+                if shared_urls:
+                    return True, f"Программный фильтр: дубликат по ссылке ({next(iter(shared_urls))[:60]})"
+
+            # 3. Проверка текстового пересечения по стеммам и 4-граммам
+            if len(cand_words) < 5 and len(cand_ngrams) < 15:
+                continue
+            for prev in (orig_prev, rew_prev, topic_prev):
                 if not prev:
                     continue
                 p_words, p_ngrams = _tokenize(prev)
@@ -1005,12 +1431,15 @@ class AIService:
                     inter_w = len(cand_words & p_words)
                     union_w = len(cand_words | p_words)
                     min_w = min(len(cand_words), len(p_words))
-                    if union_w > 0 and (inter_w / union_w >= 0.58 or (min_w >= 8 and inter_w / min_w >= 0.78)):
+                    if union_w > 0 and (
+                        inter_w / union_w >= 0.45
+                        or (min_w >= 7 and inter_w / min_w >= 0.65)
+                    ):
                         return True, "Программный фильтр: дубликат уже обработанного поста"
                 if len(p_ngrams) >= 15 and len(cand_ngrams) >= 15:
                     inter_n = len(cand_ngrams & p_ngrams)
                     union_n = len(cand_ngrams | p_ngrams)
-                    if union_n > 0 and (inter_n / union_n >= 0.56):
+                    if union_n > 0 and (inter_n / union_n >= 0.50):
                         return True, "Программный фильтр: текстовый дубликат уже обработанного поста"
 
         return False, ""
@@ -1121,8 +1550,9 @@ class AIService:
             return f"\x00TAG{idx}\x00"
 
         stashed = allowed_pattern.sub(_stash, text)
-        # Убираем битые/неподдержанные <a href="..."> и <tg-emoji> без валидных атрибутов
+        # Убираем битые/неподдержанные <a href="..."> и <tg-emoji> (включая оборванные в конце строки '<tg-emoji emoji-id=')
         stashed = re.sub(r"</?(?:a|tg-emoji)\b[^>]*>", "", stashed, flags=re.IGNORECASE)
+        stashed = re.sub(r"<(?:tg-emoji|a)\b[^>]*$", "", stashed, flags=re.IGNORECASE)
         # Оставшиеся угловые скобки (например, <int> в коде или обрывки битых тегов) безопасно экранируем
         stashed = re.sub(r"&(?!(?:lt|gt|amp|quot|#\d+);)", "&amp;", stashed)
         stashed = stashed.replace("<", "&lt;").replace(">", "&gt;")

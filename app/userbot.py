@@ -673,13 +673,23 @@ class UserbotParser:
             source_title = source["title"] if source else str(chat_id)
 
             media_items = await self._download_media(chat_id, ordered)
+            media_hashes = [
+                h
+                for h in (
+                    self._compute_image_dhash(
+                        item.get("thumb_path") if item.get("type") == "video" else item.get("path")
+                    )
+                    for item in media_items
+                )
+                if h
+            ]
 
             if not original_text and not media_items:
                 self._remember_handled(chat_id, msg_ids)
                 return
 
             # Очередь обработки ИИ (Semaphore(1)):
-            # 1) Ни один пост не теряется при всплеске активности в 19 каналах;
+            # 1) Ни один пост не теряется при всплеске активности в каналах;
             # 2) Одновременные репосты одной и той же новости в разных каналах обрабатываются строго по очереди,
             #    поэтому второй пост сразу видит первый в БД и отсекается как дубликат!
             async with self._ai_semaphore:
@@ -702,6 +712,8 @@ class UserbotParser:
                         ai_result = await self.ai.process_post(
                             original_text=original_text,
                             has_media=len(media_items) > 0,
+                            source_title=source_title,
+                            media_hashes=media_hashes,
                         )
                         break
                     except Exception as exc:
@@ -770,6 +782,8 @@ class UserbotParser:
                         rewritten_text="",
                         media_items=media_items,
                         status="filtered_ad",
+                        topic_summary=ai_result.topic_summary,
+                        media_hashes=media_hashes,
                     )
                     post_data = await self.db.get_post(post_id)
                     if post_data:
@@ -786,6 +800,8 @@ class UserbotParser:
                     rewritten_text=rewritten,
                     media_items=media_items,
                     status="pending",
+                    topic_summary=ai_result.topic_summary,
+                    media_hashes=media_hashes,
                 )
                 self._remember_handled(chat_id, msg_ids)
 
@@ -799,6 +815,26 @@ class UserbotParser:
                 )
         finally:
             self._processing_keys.difference_update(lock_keys)
+
+    @staticmethod
+    def _compute_image_dhash(image_path: str | None) -> str | None:
+        """Вычисляет 64-битный перцептивный dHash изображения (устойчив к сжатию/ресайзу Telegram)."""
+        if not image_path or not Path(image_path).exists():
+            return None
+        try:
+            from PIL import Image
+
+            with Image.open(image_path) as img:
+                gray = img.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
+                pixels = list(gray.getdata())
+                bits = 0
+                for row in range(8):
+                    row_start = row * 9
+                    for col in range(8):
+                        bits = (bits << 1) | (1 if pixels[row_start + col] > pixels[row_start + col + 1] else 0)
+                return f"{bits:016x}"
+        except Exception:
+            return None
 
     async def _download_media(
         self, chat_id: int, messages: list[Message]
@@ -902,6 +938,7 @@ class PremiumPublisherClient:
         self._pending_phone: str | None = None
         self._pending_phone_hash: str | None = None
         self._dialogs_warmed: bool = False
+        self._is_premium: bool = False
 
     def export_string_session(self) -> str:
         return StringSession.save(self.client.session)
@@ -925,12 +962,12 @@ class PremiumPublisherClient:
                 await self.client.connect()
             if await self.client.is_user_authorized():
                 me = await self.client.get_me()
-                is_prem = bool(getattr(me, "premium", False))
+                self._is_premium = bool(getattr(me, "premium", False))
                 logger.info(
                     "Premium-публикатор (Основа) подключен: %s (ID: %s, Premium=%s)",
                     getattr(me, "first_name", "User"),
                     me.id,
-                    is_prem,
+                    self._is_premium,
                 )
                 return True
         except Exception as exc:
@@ -1069,7 +1106,8 @@ class PremiumPublisherClient:
         )
 
     async def _send_single_media(self, entity, item: dict, caption: str | None) -> None:
-        safe_caption = AIService.truncate_telegram_html(caption, 1024) if caption else None
+        cap_limit = 2048 if self._is_premium else 1024
+        safe_caption = AIService.truncate_telegram_html(caption, cap_limit) if caption else None
         if item.get("type") == "video":
             attrs = []
             w = int(item.get("width") or 0)
@@ -1115,6 +1153,7 @@ class PremiumPublisherClient:
             return False
 
         entity = await self._resolve_target(target)
+        cap_limit = 2048 if self._is_premium else 1024
         if not use_media:
             if not text:
                 return False
@@ -1124,7 +1163,7 @@ class PremiumPublisherClient:
             await self._send_single_media(entity, item, caption=text or None)
         else:
             caption_for_album = (
-                AIService.truncate_telegram_html(text, 1024)
+                AIService.truncate_telegram_html(text, cap_limit)
                 if text
                 else None
             )
