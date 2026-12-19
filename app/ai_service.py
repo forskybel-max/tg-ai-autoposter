@@ -29,6 +29,7 @@ class AIService:
         self.config = config
         self.db = db
         self._discovered_gemini_fallbacks: list[str] | None = None
+        self._model_cooldowns: dict[str, float] = {}
 
     @staticmethod
     def _tokenize_special_tags(
@@ -429,31 +430,28 @@ class AIService:
                             candidates.append(name)
                 logger.info("Доступные бесплатные модели Google AI (Hydrogen/Flash/Gemma): %s", candidates)
 
-                # Приоритет КАЧЕСТВУ: gemini-4-hydrogen -> полноценные 3.8/3.7/3.6/3.5 Flash -> Gemma 4 31B -> flash-lite (только последний резерв!)
+                # Оптимальный баланс качества и скорости:
+                # gemini-4-hydrogen -> gemma-4-31b-it -> быстрые 3.5/3.1 flash-lite -> остальные flash (с кулдауном 5 мин при таймауте/503)
                 def _model_rank(name: str) -> tuple[int, str]:
                     if name == "gemini-4-hydrogen" or "hydrogen" in name:
                         return (0, name)
-                    if name == "gemini-3.8-flash":
+                    if "gemma-4" in name:
                         return (1, name)
-                    if name == "gemini-3.7-flash":
+                    if name == "gemini-3.5-flash-lite":
                         return (2, name)
-                    if name == "gemini-3.6-flash":
+                    if name == "gemini-3.1-flash-lite":
                         return (3, name)
                     if name == "gemini-3.5-flash":
                         return (4, name)
-                    if "gemma-4" in name:
+                    if name == "gemini-flash-lite-latest":
                         return (5, name)
                     if name == "gemini-flash-latest":
                         return (6, name)
                     if "gemma-3" in name or "gemma" in name:
                         return (7, name)
-                    if name == "gemini-3.5-flash-lite":
+                    if name in ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"):
                         return (8, name)
-                    if name == "gemini-3.1-flash-lite":
-                        return (9, name)
-                    if name == "gemini-flash-lite-latest":
-                        return (10, name)
-                    return (11, name)
+                    return (9, name)
 
                 candidates.sort(key=_model_rank)
                 self._discovered_gemini_fallbacks = candidates
@@ -561,45 +559,63 @@ class AIService:
         primary_model = self.config.ai_model.removeprefix("models/")
 
         async with aiohttp.ClientSession() as session:
-            first_err: Exception = RuntimeError("Primary model skipped")
-            if not skip_primary:
+            now = time.monotonic()
+            first_err: Exception = RuntimeError("Primary model on cooldown or skipped")
+            primary_ready = (not skip_primary) and (self._model_cooldowns.get(primary_model, 0.0) <= now)
+            if primary_ready:
                 try:
                     return await self._call_gemini_single(
-                        session, primary_model, system_prompt, user_text, proxy, use_low_thinking=True, use_json_schema=True, timeout_sec=16.0
+                        session, primary_model, system_prompt, user_text, proxy, use_low_thinking=True, use_json_schema=True, timeout_sec=11.0
                     )
                 except (asyncio.TimeoutError, Exception) as exc:
                     first_err = exc
                     err_lower = str(first_err).lower()
-                    logger.warning("Первичная модель %s временно недоступна (%s: %s), используем резервную модель на этот запрос...", primary_model, type(first_err).__name__, first_err)
+                    # Ставим зависшую/перегруженную модель на 5-минутный кулдаун, чтобы не тормозить очередь!
+                    cooldown_sec = 600.0 if "429" in err_lower else 300.0
+                    self._model_cooldowns[primary_model] = time.monotonic() + cooldown_sec
+                    logger.warning(
+                        "Первичная модель %s временно недоступна (%s), кулдаун %.0f сек — переключаемся на резерв...",
+                        primary_model,
+                        type(first_err).__name__,
+                        cooldown_sec,
+                    )
                     if "thinking" in err_lower or "schema" in err_lower or "mime" in err_lower:
                         try:
                             return await self._call_gemini_single(
-                                session, primary_model, system_prompt, user_text, proxy, use_low_thinking=False, use_json_schema=False, timeout_sec=16.0
+                                session, primary_model, system_prompt, user_text, proxy, use_low_thinking=False, use_json_schema=False, timeout_sec=11.0
                             )
                         except Exception:
                             pass
 
             fallbacks = await self._discover_gemini_models(session, proxy)
             last_err: Exception = first_err
-            for fb_model in fallbacks:
-                if fb_model == primary_model or "2.5" in fb_model or "omni" in fb_model:
-                    continue
-                if skip_primary and "lite" in fb_model and any("lite" not in m and m != primary_model for m in fallbacks):
-                    continue
+            # Сначала пробуем модели НЕ на кулдауне; если все на кулдауне — сбрасываем кулдауны и пробуем снова
+            active_fbs = [
+                m for m in fallbacks
+                if m != primary_model and "2.5" not in m and "omni" not in m
+                and self._model_cooldowns.get(m, 0.0) <= time.monotonic()
+            ]
+            if not active_fbs:
+                self._model_cooldowns.clear()
+                active_fbs = [m for m in fallbacks if m != primary_model and "2.5" not in m and "omni" not in m]
+
+            for fb_model in active_fbs:
                 try:
                     return await self._call_gemini_single(
-                        session, fb_model, system_prompt, user_text, proxy, use_low_thinking=True, use_json_schema=True, timeout_sec=16.0
+                        session, fb_model, system_prompt, user_text, proxy, use_low_thinking=True, use_json_schema=True, timeout_sec=11.0
                     )
                 except Exception as fb_err:
                     fb_lower = str(fb_err).lower()
                     if "schema" in fb_lower or "mime" in fb_lower or "developer instruction" in fb_lower or "thinking" in fb_lower:
                         try:
                             return await self._call_gemini_single(
-                                session, fb_model, system_prompt, user_text, proxy, use_low_thinking=False, use_json_schema=False, timeout_sec=16.0
+                                session, fb_model, system_prompt, user_text, proxy, use_low_thinking=False, use_json_schema=False, timeout_sec=11.0
                             )
                         except Exception as fb_err2:
                             fb_err = fb_err2
-                    logger.warning("Резервная модель %s не сработала: %s: %s", fb_model, type(fb_err).__name__, fb_err)
+                    cd = 600.0 if "429" in str(fb_err) else 300.0
+                    self._model_cooldowns[fb_model] = time.monotonic() + cd
+                    logger.warning("Резервная модель %s не сработала (%s), кулдаун %.0f сек", fb_model, type(fb_err).__name__, cd)
                     if "429" not in str(fb_err) or "429" in str(first_err):
                         last_err = fb_err
 
