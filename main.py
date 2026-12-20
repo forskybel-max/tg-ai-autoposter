@@ -2,10 +2,13 @@ import asyncio
 import html as _html
 import logging
 import os
+import socket
 import sys
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from app.ai_service import AIService
@@ -117,6 +120,34 @@ async def publish_scheduler_loop(
         await asyncio.sleep(30)
 
 
+class ResilientAiohttpSession(AiohttpSession):
+    """
+    Устойчивая сессия Telegram Bot API для облачных платформ (Render):
+    - принудительно использует IPv4 (socket.AF_INET), исключая обрывы IPv6;
+    - отключает залипание протухших keep-alive соединений (force_close=True);
+    - автоматически делает до 2 быстрых повторов при TelegramNetworkError (Connection reset by peer).
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._connector_init["family"] = socket.AF_INET
+        self._connector_init["force_close"] = True
+
+    async def make_request(self, bot, method, timeout=None):
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                return await super().make_request(bot, method, timeout=timeout)
+            except TelegramNetworkError as exc:
+                last_exc = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.6 * (attempt + 1))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+
 async def main() -> None:
     setup_logging()
     logger = logging.getLogger("main")
@@ -130,7 +161,7 @@ async def main() -> None:
     db = Database(config.db_path, database_url=config.database_url)
     await db.init()
 
-    bot = Bot(token=config.bot_token)
+    bot = Bot(token=config.bot_token, session=ResilientAiohttpSession())
     dp = Dispatcher(storage=MemoryStorage())
 
     ai_service = AIService(config=config, db=db)
