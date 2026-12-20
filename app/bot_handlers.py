@@ -1171,6 +1171,7 @@ def setup_router(
                 has_media=bool(post["use_media"] and post["media_items"]),
                 extra_instruction="Сформулируй другими словами без лишней воды, сохранив оригинальное оформление, цитаты, абзацы и ссылки.",
                 source_title=post["source_title"],
+                force=True,
             )
             if ai_res.rewritten_text:
                 await db.update_post_text(post_id, ai_res.rewritten_text)
@@ -1201,6 +1202,7 @@ def setup_router(
                 has_media=bool(post["use_media"] and post["media_items"]),
                 extra_instruction=message.text.strip(),
                 source_title=post["source_title"],
+                force=True,
             )
             if ai_res.rewritten_text:
                 await db.update_post_text(int(post_id), ai_res.rewritten_text)
@@ -1335,6 +1337,7 @@ def setup_router(
                     has_media=has_media,
                     extra_instruction=instruction,
                     source_title=post["source_title"],
+                    force=True,
                 )
             if ai_res.rewritten_text:
                 await db.update_post_text(post_id, ai_res.rewritten_text)

@@ -126,14 +126,17 @@ class AIService:
         extra_instruction: str = "",
         source_title: str = "",
         media_hashes: list[str] | None = None,
+        force: bool = False,
     ) -> AIResult:
         """
         Проверяет пост на рекламу/дубли, очищает от чужих ссылок/подписей/футеров
         и бережно переписывает с полным сохранением структуры, списков и <tg-emoji>.
+        При force=True (ручной парсинг / принудительная перегенерация) пропускает отсев
+        рекламы и дублей, гарантированно переписывая и очищая пост через ИИ.
         """
         style_prompt = await self.db.get_setting("style_prompt")
         signature = await self.db.get_setting("channel_signature")
-        filter_ads = (await self.db.get_setting("filter_ads", "1")) == "1"
+        filter_ads = (await self.db.get_setting("filter_ads", "1")) == "1" and not force
         custom_palette = (await self.db.get_setting("custom_emoji_palette", "")).strip()
         emoji_list_bullet = (await self.db.get_setting("emoji_list_bullet", "")).strip()
         emoji_headline = (await self.db.get_setting("emoji_headline", "")).strip()
@@ -213,16 +216,17 @@ class AIService:
         min_ai_score = int(await self.db.get_setting("min_ai_score", "6") or "6")
 
         # 3. Компактный реестр 60 последних тем для смысловой проверки кросс-канальных дублей
-        recent_snippets = await self.db.get_recent_post_snippets(limit=60)
         recent_context = ""
-        if recent_snippets:
-            formatted = "\n".join(f"{idx + 1}. {s}" for idx, s in enumerate(recent_snippets))
-            recent_context = (
-                "\nРеестр последних 60 тем (ЕСЛИ новый пост рассказывает о том же самом событии, "
-                "исследовании, релизе модели, сервисе или раздаче, даже на другом языке или другими словами — "
-                'ОБЯЗАТЕЛЬНО отклони его: "is_rejected": true, "reject_reason": "Дубликат темы #N"):\n'
-                f"{formatted}\n"
-            )
+        if filter_ads and not extra_instruction:
+            recent_snippets = await self.db.get_recent_post_snippets(limit=60)
+            if recent_snippets:
+                formatted = "\n".join(f"{idx + 1}. {s}" for idx, s in enumerate(recent_snippets))
+                recent_context = (
+                    "\nРеестр последних 60 тем (ЕСЛИ новый пост рассказывает о том же самом событии, "
+                    "исследовании, релизе модели, сервисе или раздаче, даже на другом языке или другими словами — "
+                    'ОБЯЗАТЕЛЬНО отклони его: "is_rejected": true, "reject_reason": "Дубликат темы #N"):\n'
+                    f"{formatted}\n"
+                )
 
         # 4. Безопасная токенизация <tg-emoji> и <a href> (0 кавычек внутри HTML-атрибутов в JSON!)
         tokenized_original, emoji_tokens, link_tokens = self._tokenize_special_tags(

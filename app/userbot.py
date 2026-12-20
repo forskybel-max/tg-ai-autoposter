@@ -714,6 +714,7 @@ class UserbotParser:
                             has_media=len(media_items) > 0,
                             source_title=source_title,
                             media_hashes=media_hashes,
+                            force=force,
                         )
                         break
                     except Exception as exc:
@@ -795,7 +796,9 @@ class UserbotParser:
                     self._remember_handled(chat_id, msg_ids)
                     return
 
-                rewritten = ai_result.rewritten_text or original_text
+                rewritten = ai_result.rewritten_text or self.ai.strip_donor_watermarks(
+                    original_text, source_title=source_title
+                )
                 post_id = await self.db.create_post(
                     source_chat_id=chat_id,
                     source_msg_id=msg_id,
