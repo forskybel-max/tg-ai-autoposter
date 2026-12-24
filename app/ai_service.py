@@ -349,11 +349,11 @@ class AIService:
             "Игры из Epic Games / Steam — это НЕ халява канала, их нужно ОТКЛОНЯТЬ (is_rejected: true)! Сам хэштег #халява не пиши.\n"
             "7. ПОЛЕ topic_summary: обязательно напиши в 1 короткое предложение на русском (8–15 слов) суть новости "
             "(кто/что выпустил/сделал и главная цифра/факт) — это используется для точной защиты от дубликатов.\n"
-            "8. СТРОГАЯ ОЦЕНКА ВАЖНОСТИ (ai_score от 1 до 10 и ai_category): НЕ завышай оценки! "
-            "9–10 = крупный релиз/продукт ИИ-гиганта (OpenAI, Anthropic, Google, DeepSeek, Qwen, Meta, xAI, Cursor и др.), громкий прорыв в вайбкодинге или жирная ИИ-халява; "
-            "8 = важный новый ИИ-инструмент, который можно сразу попробовать, или сильный апдейт по вайбкодингу/халяве; "
-            "6–7 = второстепенная/проходная новость; "
-            "1–5 = бизнес-сплетни, прогнозы Уолл-стрит, суды/драмы, PR-кейсы компаний, узкие научные статьи, мелкие плагины, оффтоп, реклама. "
+            "8. ОЦЕНКА ВАЖНОСТИ (ai_score от 1 до 10 и ai_category):\n"
+            "- 9–10 = крупный релиз/продукт ИИ-гиганта (OpenAI, Anthropic, Google, DeepSeek, Qwen, Meta, xAI, Cursor, Antigravity и др.), громкий прорыв в вайбкодинге или жирная ИИ-халява (бесплатные API-кредиты/подписки/безлимитный доступ к топ-моделям);\n"
+            "- 7–8 = важный апдейт/фича у ИИ-гиганта или сервиса (например, MCP-серверы, новые агенты, бесплатные тарифы, сильные AI-инструменты и практические гайды по вайбкодингу, полезные ИИ-раздачи);\n"
+            "- 5–6 = второстепенная/проходная новость;\n"
+            "- 1–4 = бизнес-сплетни, прогнозы Уолл-стрит, суды/штрафы/драмы, PR-кейсы компаний, узкие медицинские статьи, видеоигры, еда, мемы без пользы, реклама. "
             "Категория: ai_news | vibe_coding | freebie | tool | research | offtopic | ad."
         )
 
@@ -393,15 +393,18 @@ class AIService:
             and parsed.ai_score > 0
             and parsed.ai_score < min_ai_score
         ):
-            return AIResult(
-                is_rejected=True,
-                reject_reason=f"Низкий рейтинг ИИ (⭐{parsed.ai_score}/10 < порога {min_ai_score})",
-                rewritten_text="",
-                topic_summary=parsed.topic_summary,
-                ai_score=parsed.ai_score,
-                ai_category=parsed.ai_category,
-                embedding=post_embedding,
-            )
+            # Реальную ИИ-халяву и вайбкодинг-инструменты с оценкой 7 не режем, если порог стоит 8
+            is_priority_cat = parsed.is_freebie or parsed.ai_category in ("freebie", "vibe_coding")
+            if not (is_priority_cat and parsed.ai_score >= max(6, min_ai_score - 1)):
+                return AIResult(
+                    is_rejected=True,
+                    reject_reason=f"Низкий рейтинг ИИ (⭐{parsed.ai_score}/10 < порога {min_ai_score})",
+                    rewritten_text="",
+                    topic_summary=parsed.topic_summary,
+                    ai_score=parsed.ai_score,
+                    ai_category=parsed.ai_category,
+                    embedding=post_embedding,
+                )
 
         # Страховка от оборванного ответа слабой модели (например, <25% длины оригинала или битый обрывок тега)
         cand_vis_len = self.visible_length(parsed.rewritten_text)
@@ -1559,6 +1562,21 @@ class AIService:
         return len(_html.unescape(plain))
 
     @staticmethod
+    def _is_informative_dhash(h: str) -> bool:
+        """
+        Отсекает вырожденные/плоские dHash (например 0000000000000000 от чёрных кадров превью видео
+        или почти сплошного фона — меньше 6 или больше 58 единичных бит из 64),
+        чтобы разные видео с чёрным первым кадром НИКОГДА не считались дубликатами друг друга!
+        """
+        if not h or len(h) != 16:
+            return False
+        try:
+            ones = int(h, 16).bit_count()
+            return 6 <= ones <= 58
+        except Exception:
+            return False
+
+    @staticmethod
     def _dhash_hamming(h1: str, h2: str) -> int:
         try:
             return (int(h1, 16) ^ int(h2, 16)).bit_count()
@@ -1915,7 +1933,7 @@ class AIService:
 
         cand_urls = cls._extract_normalized_urls(candidate_text)
         cand_words, cand_ngrams = _tokenize(candidate_text)
-        cand_hashes = [h for h in (candidate_hashes or []) if h]
+        cand_hashes = [h for h in (candidate_hashes or []) if cls._is_informative_dhash(h)]
 
         for row in recent_rows:
             if len(row) >= 4:
@@ -1924,11 +1942,12 @@ class AIService:
                 orig_prev, rew_prev = row[0], row[1]
                 topic_prev, prev_hashes = "", []
 
-            # 1. Проверка визуального совпадения картинок (dHash)
-            if cand_hashes and prev_hashes:
+            # 1. Проверка визуального совпадения картинок (только для информативных dHash, не чёрных кадров!)
+            valid_prev_hashes = [ph for ph in prev_hashes if cls._is_informative_dhash(ph)]
+            if cand_hashes and valid_prev_hashes:
                 for ch in cand_hashes:
-                    for ph in prev_hashes:
-                        if cls._dhash_hamming(ch, ph) <= 6:
+                    for ph in valid_prev_hashes:
+                        if cls._dhash_hamming(ch, ph) <= 5:
                             return True, "Программный фильтр: дубликат по изображению (dHash)"
 
             # 2. Проверка совпадения внешних ссылок (одна и та же статья/GitHub/релиз)

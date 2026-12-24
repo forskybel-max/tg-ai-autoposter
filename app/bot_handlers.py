@@ -1553,10 +1553,9 @@ def setup_router(
         await call.message.edit_text(
             "➕ <b>Добавление внешнего источника</b>\n\n"
             "Отправьте ссылку или идентификатор (можно несколько с новой строки):\n"
-            "• <b>RSS / Atom / RSS-мост для X (RSS.app / RSSHub):</b> <code>https://rss.app/feeds/xxx.xml</code>\n"
-            "• <b>Reddit сабреддит:</b> <code>r/OpenAI</code> или <code>https://reddit.com/r/MachineLearning</code>\n"
-            "• <b>X (Twitter) аккаунт:</b> <code>@sama</code> или <code>https://x.com/karpathy</code>\n"
-            "• <b>Bluesky аккаунт:</b> <code>karpathy.bsky.social</code>\n"
+            "• <b>RSS / Atom / RSS-мост для X (Twitter):</b> <code>https://rss.app/feeds/xxx.xml</code> (рекомендуется для X — X закрыл чтение по @никнейму без ключа!)\n"
+            "• <b>Bluesky аккаунт (бесплатно без ключей):</b> <code>karpathy.bsky.social</code>\n"
+            "• <b>Reddit сабреддит:</b> <code>r/OpenAI</code>\n"
             "• <b>Свой формат:</b> <code>rss | Название | https://site.com/feed.xml</code>",
             parse_mode="HTML",
             reply_markup=kb,

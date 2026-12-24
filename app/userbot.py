@@ -829,7 +829,11 @@ class UserbotParser:
 
     @staticmethod
     def _compute_image_dhash(image_path: str | None) -> str | None:
-        """Вычисляет 64-битный перцептивный dHash изображения (устойчив к сжатию/ресайзу Telegram)."""
+        """
+        Вычисляет 64-битный перцептивный dHash изображения (устойчив к сжатию/ресайзу Telegram).
+        Возвращает None для однотонных/чёрных кадров (например, fade-in превью видео),
+        где бит единиц < 6 или > 58, чтобы исключить ложные совпадения разных видео!
+        """
         if not image_path or not Path(image_path).exists():
             return None
         try:
@@ -843,6 +847,9 @@ class UserbotParser:
                     row_start = row * 9
                     for col in range(8):
                         bits = (bits << 1) | (1 if pixels[row_start + col] > pixels[row_start + col + 1] else 0)
+                ones = bits.bit_count()
+                if ones < 6 or ones > 58:
+                    return None
                 return f"{bits:016x}"
         except Exception:
             return None

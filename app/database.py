@@ -100,7 +100,7 @@ class Database:
             "emoji_list_bullet": "",
             "emoji_headline": "",
             "publisher_string_session": "",
-            "min_ai_score": "8",
+            "min_ai_score": "7",
             "schedule_interval_hours": "2",
             "schedule_start_hour": "9",
             "schedule_end_hour": "23",

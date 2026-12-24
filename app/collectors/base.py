@@ -69,7 +69,10 @@ def normalize_url(url: str) -> str:
 
 
 def compute_image_dhash(image_path: str | Path | None) -> str | None:
-    """Вычисляет 64-битный перцептивный dHash изображения (устойчив к сжатию/ресайзу)."""
+    """
+    Вычисляет 64-битный перцептивный dHash изображения.
+    Отбрасывает плоские/чёрные кадры (<6 или >58 единичных бит), чтобы не было ложных дублей.
+    """
     if not image_path or not Path(image_path).exists():
         return None
     try:
@@ -83,6 +86,9 @@ def compute_image_dhash(image_path: str | Path | None) -> str | None:
                     bits = (bits << 1) | (
                         1 if pixels[row_start + col] > pixels[row_start + col + 1] else 0
                     )
+            ones = bits.bit_count()
+            if ones < 6 or ones > 58:
+                return None
             return f"{bits:016x}"
     except Exception:
         return None

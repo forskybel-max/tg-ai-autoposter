@@ -155,6 +155,15 @@ class CollectorManager:
         await self.db.touch_web_source_polled(web_source_id)
         self._last_polled_mem[web_source_id] = datetime.now(timezone.utc)
         if not items:
+            if ws["source_type"] == "twitter" and not str(ws["url_or_handle"]).startswith(("http://", "https://")) and not self.config.x_bearer_token:
+                return (
+                    False,
+                    f"X (Twitter) заблокировал анонимное чтение ленты «{ws['title']}» без ключа.\n\n"
+                    "Чтобы парсить этот аккаунт бесплатно и стабильно:\n"
+                    "1) Создайте бесплатный RSS-фид на rss.app (или FetchRSS / свой RSSHub) для этого X-аккаунта;\n"
+                    "2) Удалите старую запись и добавьте в «🌐 Веб-источники» полученную ссылку вида https://rss.app/feeds/....xml\n"
+                    "(либо задайте X_BEARER_TOKEN в настройках Render).",
+                )
             return False, f"Из «{ws['title']}» сейчас не удалось получить свежих записей (или фильтр рейтинга отсёк все посты)."
 
         # Берём самую первую необработанную запись, или самую свежую с force=True
