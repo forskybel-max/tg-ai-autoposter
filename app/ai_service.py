@@ -1585,7 +1585,10 @@ class AIService:
 
     @staticmethod
     def _extract_normalized_urls(text: str) -> set[str]:
-        """Извлекает внешние URL (не t.me) без utm/ref параметров для детекции кросс-канальных дублей."""
+        """
+        Извлекает внешние URL (не t.me и не ссылки на профили/каналы авторов вроде youtube.com/@channel)
+        без utm/ref параметров для точной детекции кросс-канальных дублей.
+        """
         urls: set[str] = set()
         raw_urls = re.findall(r"https?://[^\s\"'<>)\]]+", text, flags=re.IGNORECASE)
         for u in raw_urls:
@@ -1598,6 +1601,24 @@ class AIService:
             base = base.split("#")[0].rstrip("/")
             # Пропускаем слишком общие корневые домены без пути (например, просто github.com или google.com)
             if "/" not in base:
+                continue
+            # Пропускаем ссылки на профили/соцсети каналов-доноров (youtube.com/@ai4svoi, boosty.to/..., vk.com/..., instagram.com/...)
+            # — они повторяются в подписи КАЖДОГО поста одного донора и НЕ являются ссылкой на саму новость!
+            if re.match(
+                r"^(?:"
+                r"(?:m\.)?youtube\.com/(?:@|channel/|c/|user/)[^/?#]+"
+                r"|boosty\.to/[^/?#]+"
+                r"|vk\.com/[^/?#]+"
+                r"|dzen\.ru/[^/?#]+"
+                r"|instagram\.com/[^/?#]+"
+                r"|tiktok\.com/@[^/?#]+"
+                r"|twitch\.tv/[^/?#]+"
+                r"|x\.com/[^/?#]+"
+                r"|twitter\.com/[^/?#]+"
+                r")$",
+                base,
+                flags=re.IGNORECASE,
+            ):
                 continue
             if query:
                 kept_params = [
@@ -1687,34 +1708,36 @@ class AIService:
             if not last_raw.strip():
                 lines.pop()
                 continue
-            plain_line = cls.strip_html_tags(last_raw).strip()
-            plain_low = plain_line.lower()
+            # ВАЖНО: считаем ВИДИМУЮ длину строки без подставленных URL из <a href="...">,
+            # иначе футер вида «✈️ <a href="t.me/+...">AI для своих</a> | 📹 <a href="youtube.com/@ai4svoi">Youtube</a>»
+            # раздувается до 125+ символов и не распознаётся как короткая подпись!
+            import html as _html
+            vis_line = _html.unescape(re.sub(r"</?[a-zA-Z0-9_-]+(?:\s+[^>]*)?>", "", last_raw)).strip()
+            vis_low = vis_line.lower()
             is_footer = False
 
-            # а) Короткая строка с разделителем '|' (навигационный футер вида «💀 иишко | Чат | Бесплатное API»)
-            if "|" in plain_line and len(plain_line) <= 95:
-                parts = [p.strip() for p in plain_line.split("|") if p.strip()]
-                if len(parts) >= 2 and all(len(p) <= 35 for p in parts):
+            # а) Короткая строка с разделителем '|' (навигационный футер вида «💀 иишко | Чат | Бесплатное API» или «AI для своих | Youtube»)
+            if "|" in vis_line and len(vis_line) <= 95:
+                parts = [p.strip() for p in vis_line.split("|") if p.strip()]
+                if len(parts) >= 2 and all(len(p) <= 40 for p in parts):
                     is_footer = True
 
             # б) Строка содержит стоп-маркеры рекламного футера (виртуальные карты, наш чат, erid и т.п.)
-            if not is_footer and len(plain_line) <= 130 and footer_ad_re.search(plain_line):
+            if not is_footer and len(vis_line) <= 130 and footer_ad_re.search(vis_line):
                 is_footer = True
 
             # в) Строка состоит из ссылки на t.me / telegram.me или упоминания @канала
-            if not is_footer and len(plain_line) <= 110 and re.search(
+            if not is_footer and len(vis_line) <= 85 and re.search(
                 r'(?:href=["\'](?:https?://)?(?:t\.me|telegram\.me)/|https?://(?:t\.me|telegram\.me)/|@[a-zA-Z0-9_]{4,32})',
                 last_raw,
                 flags=re.IGNORECASE,
             ):
-                # Проверяем, что строка короткая — это именно подпись/ссылка в хвосте, а не абзац новости
-                if len(plain_line) <= 75:
-                    is_footer = True
+                is_footer = True
 
             # г) Короткая строка в хвосте содержит название текущего или известного донора
-            if not is_footer and len(plain_line) <= 85:
+            if not is_footer and len(vis_line) <= 85:
                 for title in known_donors:
-                    if title.lower() in plain_low:
+                    if title.lower() in vis_low:
                         is_footer = True
                         break
 
@@ -1950,9 +1973,11 @@ class AIService:
                         if cls._dhash_hamming(ch, ph) <= 5:
                             return True, "Программный фильтр: дубликат по изображению (dHash)"
 
-            # 2. Проверка совпадения внешних ссылок (одна и та же статья/GitHub/релиз)
+        # 2. Проверка совпадения внешних ссылок (одна и та же статья/GitHub/релиз)
+            #    Обязательно чистим футер у старого поста тоже, чтобы ссылки на соцсети донора не давали ложных дублей!
             if cand_urls:
-                prev_urls = cls._extract_normalized_urls(f"{orig_prev}\n{rew_prev}")
+                prev_cleaned = cls.strip_donor_watermarks(orig_prev)
+                prev_urls = cls._extract_normalized_urls(f"{prev_cleaned}\n{rew_prev}")
                 shared_urls = cand_urls & prev_urls
                 if shared_urls:
                     return True, f"Программный фильтр: дубликат по ссылке ({next(iter(shared_urls))[:60]})"
